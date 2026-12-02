@@ -117,7 +117,9 @@ For every line the diff DELETES or replaces, name the invariant it enforced. Sea
 
 ### E. Language / framework pitfalls (TypeScript: `client/`, `conformance/`)
 
+- **`Date` holds milliseconds; Postgres `timestamptz` holds microseconds.** A timestamp `conformance/` reads back through Bun's `SQL` (`stack.db`) is truncated, so a test that feeds it into another query matches nothing (`WHERE created_at = ${row.created_at}`) or gets the same row again (a keyset cursor `> ${last}`), and an expiry compared in JavaScript can disagree with the same expiry compared in SQL. Carry the database's text form (`created_at::text`), or compare and move the clock in SQL (`now() - interval '31 seconds'`).
 - **`noUncheckedIndexedAccess` is on**, so `arr[i]` is `T | undefined`. A `!` added to silence it is a claim the index is in range — check the guard that makes it true.
+- **A parameter cast straight to `::jsonb` is JSON-encoded by Bun a second time**, so a row a conformance test arranges with `${JSON.stringify(x)}::jsonb` holds a jsonb *string*, not an object, and the server under test reads a row it could never have written. Bind the stringified value as text and let Postgres cast it — `${json}::text::jsonb`, as `jobs.test.ts` and `server.test.ts` do.
 - **`crypto.timingSafeEqual` throws on inputs of different lengths.** Compare fixed-length digests (SHA-256 of both sides), never raw user input against a stored secret; a `try` around it that returns `false` on the throw reintroduces the length side channel.
 - **`mock.module` in `bun:test` is process-global** and leaks into every later test file in the run. Use injected fakes; a diff that reaches for `mock.module` instead is a finding.
 
