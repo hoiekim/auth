@@ -73,12 +73,12 @@ A deployment chooses how releases reach it (`docs/DESIGN.md` §11):
   upgrades by moving the pin in its own configuration, where it reviews the
   change. A push to this repository can't reach it on its own.
 
-**From a Bun image.** Older `sha-<short sha>` tags hold an image of the
-service written in TypeScript on Bun, so a deployment that ran one moves to
-the current server at its first release after them: following releases, at
-the next deploy; pinned, when it moves the pin. The database and the
-configuration stay as they are, and copies of each can serve side by side
-during the deploy (`docs/DESIGN.md` §16). Check the deployment against §16's
+**From a Bun image.** The `sha-<short sha>` tags before `sha-35e5e74` hold
+an image of the service written in TypeScript on Bun. `sha-35e5e74` is the
+one image checked serving side by side with a Bun copy on one database
+(`docs/DESIGN.md` §16), so a deployment still on a Bun tag moves to
+`sha-35e5e74` with a rolling deploy, its database and configuration as they
+are, before it takes any later image. Check the deployment against §16's
 list of what differs first: some `DATABASE_URL` parameters, the TLS
 certificate Postgres presents, a `.env` file (the server reads none), the
 CLI's name in runbooks (`auth cli`, below), and the user the image runs as,

@@ -1077,13 +1077,16 @@ together with this list:
 `Cargo.lock` pins every one, and what they pull in, and the image builds
 with `--locked`. A deployment that runs the image trusts that list (§9.5).
 
-**From a Bun image.** Older images ran the service on Bun. Everything either
-stores or hands out has one format: the password hashes (§9.1), the
+**From a Bun image.** The images before `sha-35e5e74` ran the service on
+Bun. `sha-35e5e74`, the first image of this server, passed CI serving side
+by side with a Bun copy on one database: everything the two stored or
+handed out had one format, the password hashes (§9.1), the
 ciphertexts with their key versions (§9.3), sealed cookies and CSRF tokens
 (§9.2), signing keys and tokens (§7.3), the SHA-256 lookups, and the
-advisory-lock and rate-limit keys. So a deployment moves from a Bun image to
-the current one with an ordinary rolling deploy (`docs/DEPLOYMENT.md` §2),
-copies of each serving side by side on one database. What it sees differ:
+advisory-lock and rate-limit keys. Nothing has checked that against a Bun
+copy since, so a deployment on a Bun image moves to `sha-35e5e74` with an
+ordinary rolling deploy (`docs/DEPLOYMENT.md` §2), then onward as from any
+release. What it sees differ:
 - The CLI's name, `auth cli` where it was `bun cli.ts`, in its commands and
   in the messages that name it.
 - The image: one binary onto `debian:bookworm-slim`, run as `nobody`, its
