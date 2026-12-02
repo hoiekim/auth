@@ -343,6 +343,34 @@ describe.skipIf(!enabled)("signing in", () => {
       expect(Buffer.from(await res.arrayBuffer()).equals(readFileSync(join(ASSET_DIR, "favicon.ico")))).toBe(true);
     });
 
+    const served = async (path: string): Promise<Uint8Array> => new Uint8Array(await (await fetch(`${stack.url}${path}`)).arrayBuffer());
+
+    test("the favicon has 16, 32 and 48 px layers", async () => {
+      const body = await served("/favicon.ico");
+      const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+      // ICONDIR: reserved 0, type 1 (icon), then one 16-byte entry per layer
+      // whose first byte is its width.
+      expect([view.getUint16(0, true), view.getUint16(2, true)]).toEqual([0, 1]);
+      const count = view.getUint16(4, true);
+      const widths = Array.from({ length: count }, (_, i) => body[6 + 16 * i]);
+      expect(widths.sort((a, b) => a! - b!)).toEqual([16, 32, 48]);
+    });
+
+    test("the SVG icon is SVG, with no style or script for a CSP to refuse", async () => {
+      const text = new TextDecoder().decode(await served("/assets/icon.svg"));
+      expect(text.startsWith("<svg ")).toBe(true);
+      expect(text).not.toMatch(/<style|<script|\son\w+=|href=/i);
+    });
+
+    test("the apple-touch-icon is a 180 px PNG", async () => {
+      const body = await served("/assets/apple-touch-icon.png");
+      expect(Array.from(body.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+      // IHDR's width and height follow the 8-byte signature and the chunk's
+      // 8-byte length and type.
+      expect([view.getUint32(16), view.getUint32(20)]).toEqual([180, 180]);
+    });
+
     test.each(["nope.js", "STYLE.CSS", "style.css.map", "favicon.png", "index.html", "style"])("/assets/%s is a JSON 404", async (name) => {
       const res = await fetch(`${stack.url}/assets/${name}`);
       expect(res.headers.get("Cache-Control")).toBe("no-store");
