@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { SoftAuthenticator } from "../src/testing/authenticator";
+import { SoftAuthenticator } from "./authenticator";
 import { backChannel, type Browser, defaultServices, enabled, linkIn, nest, newId, REDIRECTS, sha1Hex, sha256, signInTo, Stack, type TestUser, totp, waitFor } from "./harness";
 
 // The pages around an account's life (docs/DESIGN.md U5–U7, §7.5, §9.1,

@@ -7,39 +7,15 @@ limits) is the deployment's own configuration (`docs/DESIGN.md` §2).
 
 ## 1. The image
 
-There are two, one for each implementation of the service
-(`docs/DESIGN.md` §16), and CD publishes the Rust server's (§2).
-`Dockerfile` builds the Bun server's in two stages:
-
-- **Builder**, on `oven/bun:1.4.4`: installs from `bun.lock`, runs
-  `bun run typecheck` and `bun test`, then deletes the test files and
-  their helpers in `src/testing`. The
-  database tests skip here, with no `TEST_DATABASE_URL`; CI runs them, and CD
-  publishes only commits whose CI passed.
-- **Runtime**, on `oven/bun:1.4.4-slim`: installs production dependencies
-  only and copies `src` and the break-glass `cli.ts`, all owned by root, and runs as `bun`, which can read
-  the code but not change it. The server runs under `bun --no-install`, so
-  an import that isn't in `node_modules` fails instead of fetching a package
-  at run time.
-
-**It runs from source** (`bun src/index.ts`), with no bundle step. Bun's
-bundler replaces `process.env.NODE_ENV` with a constant at build time, so a
-bundled server decides anything that reads it when the image is built, not
-when it runs. The service reads no `NODE_ENV` at all, and sets
-`development: false` on `Bun.serve` itself, since Bun would otherwise derive
-that from `NODE_ENV`.
-
-**The Rust server's image**, the one CD publishes. `rust/Dockerfile` builds
-it from the repository root: `docker build -f rust/Dockerfile .`. Its builder, on
-`rust:1.97.0-slim-bookworm` (the version `rust/rust-toolchain.toml` pins),
-runs the unit tests and compiles one binary from `Cargo.lock`'s exact
-dependencies, with the migrations and assets of `src/` built in; its runtime,
-on `debian:bookworm-slim`, holds that binary alone, owned by root and run as
-`nobody`. `auth` is the server, `auth cli <command>` the break-glass CLI, and
-`auth healthcheck` what its `HEALTHCHECK` runs. Everything else in this
-document holds for both images: the environment, health, stopping, the
-database and the network. A deployment that wants the Bun image builds it:
-`docker build .`.
+`Dockerfile` builds it (`docker build .`), and CD publishes it (§2). Its
+builder, on `rust:1.97.0-slim-bookworm` (the version `rust-toolchain.toml`
+pins), runs the unit tests and compiles one binary from `Cargo.lock`'s exact
+dependencies, with the migrations and assets of `src/` built in. The
+conformance suite, which needs Postgres, runs in CI instead, and CD
+publishes only commits whose CI passed. Its runtime, on
+`debian:bookworm-slim`, holds that binary alone, owned by root and run as
+`nobody`. `auth` is the server, `auth cli <command>` the break-glass CLI,
+and `auth healthcheck` what its `HEALTHCHECK` runs.
 
 **Health.** `HEALTHCHECK` runs `GET /healthz` every 30 seconds. It answers
 200 when the database answers within two seconds, and 503 otherwise. At
@@ -50,17 +26,16 @@ waits for it rather than exiting.
 
 **Stopping.** On SIGTERM the server stops accepting connections, finishes
 the requests in flight, closes its database pool and exits 0. The `CMD` is
-in exec form, so the server (`auth`, or `bun` in the Bun image) is PID 1 and
-receives the signal. CI's `image` job
-checks this on every PR: it starts the image with a services file, waits for
-its own `HEALTHCHECK` to report healthy, runs the CLI inside it, and stops
-it. The `rust-image` job does the same for the Rust server's image.
+in exec form, so the server (`auth`) is PID 1 and receives the signal. CI's
+`image` job checks this on every PR: it starts the image with a services
+file, waits for its own `HEALTHCHECK` to report healthy, runs the CLI inside
+it, and stops it.
 
 ## 2. Releases
 
 1. A PR merges to `main`.
-2. CI runs on the push. Once it passes, CD builds the Rust server's image of
-   `main`'s tip (`rust/Dockerfile`), pushes it to Docker Hub as
+2. CI runs on the push. Once it passes, CD builds the image of `main`'s tip
+   (`Dockerfile`), pushes it to Docker Hub as
    `<namespace>/auth:latest` and `<namespace>/auth:sha-<short sha>`
    (the namespace is the account the CD secrets below name), and records the
    image digest in the run's summary.
@@ -98,18 +73,16 @@ A deployment chooses how releases reach it (`docs/DESIGN.md` §11):
   upgrades by moving the pin in its own configuration, where it reviews the
   change. A push to this repository can't reach it on its own.
 
-**From the Bun image to the Rust one.** Older `sha-<short sha>` tags hold
-the Bun server's image, so a deployment that ran one moves to the Rust
-server at its first release after them: following releases, at the next
-deploy; pinned, when it moves the pin. The database and the configuration
-stay as they are, and copies of either can serve side by side during the
-deploy (`docs/DESIGN.md` §16). Check the deployment against §16's list of
-what differs first: some `DATABASE_URL` parameters, the TLS certificate
-Postgres presents, a `.env` file (the Rust server reads none), the CLI's
-name in runbooks (`auth cli`, below), and the user the image runs as,
-`nobody` (65534), which must be able to read a mounted services file. To go
-back, pin the digest of an older `sha-<short sha>` tag, or build
-`Dockerfile`.
+**From a Bun image.** Older `sha-<short sha>` tags hold an image of the
+service written in TypeScript on Bun, so a deployment that ran one moves to
+the current server at its first release after them: following releases, at
+the next deploy; pinned, when it moves the pin. The database and the
+configuration stay as they are, and copies of each can serve side by side
+during the deploy (`docs/DESIGN.md` §16). Check the deployment against §16's
+list of what differs first: some `DATABASE_URL` parameters, the TLS
+certificate Postgres presents, a `.env` file (the server reads none), the
+CLI's name in runbooks (`auth cli`, below), and the user the image runs as,
+`nobody` (65534), which must be able to read a mounted services file.
 
 **Rolling back.** Following releases, revert the change here, which
 releases and deploys the code before it, or pin the previous digest until a
@@ -216,10 +189,10 @@ copy.
 ### First admin and client secrets
 
 Run the CLI inside a running container (`docker exec <container> auth cli
-…`; in the Bun image, `bun cli.ts …`). Every change it makes to users,
-access, secrets, encryption or imported data is audited as `host-cli` and
-alerted. Every command but `help` applies pending migrations first, which is
-neither audited nor alerted.
+…`). Every change it makes to users, access, secrets, encryption or
+imported data is audited as `host-cli` and alerted. Every command but
+`help` applies pending migrations first, which is neither audited nor
+alerted.
 
 ```sh
 auth cli user create --username alice --email alice@example.com --access auth:admin
@@ -350,7 +323,7 @@ service keeps nothing in memory that another copy needs (`docs/DESIGN.md`
 ## 4. Settings of this repository
 
 - **A branch ruleset on `main`:** changes only by pull request, code-owner
-  review required (`.github/CODEOWNERS`), the `check`, `image`, `rust` and
-  `rust-image` CI jobs required, no force pushes.
+  review required (`.github/CODEOWNERS`), the `check` and `image` CI jobs
+  required, no force pushes.
 - **Private vulnerability reporting on** (`SECURITY.md`).
 - **The CD secrets** from §2.

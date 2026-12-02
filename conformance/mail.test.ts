@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { SoftAuthenticator } from "../src/testing/authenticator";
+import { SoftAuthenticator } from "./authenticator";
 import { Browser, enabled, fromBase32, linkIn, newId, Stack, totp, waitFor, type Mail, type ServerProcess, type TestUser } from "./harness";
 
 // The emails auth sends and how it sends them (docs/DESIGN.md §9.1, §11;

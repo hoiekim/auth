@@ -5,11 +5,9 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
-// The conformance suite's support: it starts a server as a deployment would,
-// as a process configured through its environment, and reaches it only over
-// HTTP, SMTP and Postgres. The same tests run against either backend:
-// AUTH_BACKEND=bun (the default) starts src/index.ts, AUTH_BACKEND=rust the
-// binary built from rust/. Nothing here imports the server's code.
+// The conformance suite's support: it starts the server as a deployment
+// would, as a process configured through its environment, and reaches it only
+// over HTTP, SMTP and Postgres: the binary `cargo build --release` makes.
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -17,31 +15,18 @@ export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
 // The suite needs Postgres; without it every file skips, like the database tests.
 export const enabled = Boolean(TEST_DATABASE_URL);
 
-export type Backend = "bun" | "rust";
-const requested = process.env.AUTH_BACKEND ?? "bun";
-if (requested !== "bun" && requested !== "rust") throw new Error(`AUTH_BACKEND must be "bun" or "rust", not "${requested}"`);
-export const BACKEND: Backend = requested;
+const SERVER_BIN = process.env.AUTH_BIN ?? join(ROOT, "target", "release", "auth");
 
-const RUST_BIN = process.env.AUTH_RUST_BIN ?? join(ROOT, "rust", "target", "release", "auth");
+// How the break-glass CLI is called, as its own messages name it.
+export const CLI = "auth cli";
 
-// How each backend's break-glass CLI is called, as its own messages name it.
-export const CLI = BACKEND === "bun" ? "bun cli.ts" : "auth cli";
-
-// The backend that isn't under test, and whether it can be started too: for
-// the tests that run a copy of each on one database, as a deployment moving
-// from one to the other does.
-export const OTHER: Backend = BACKEND === "bun" ? "rust" : "bun";
-export const bothBackends = existsSync(RUST_BIN);
-
-function serverCommand(backend: Backend = BACKEND): string[] {
-  if (backend === "bun") return ["bun", "--no-install", join(ROOT, "src", "index.ts")];
-  if (!existsSync(RUST_BIN)) throw new Error(`the Rust server isn't built: cargo build --release --manifest-path rust/Cargo.toml (looked for ${RUST_BIN})`);
-  return [RUST_BIN];
+function serverCommand(): string[] {
+  if (!existsSync(SERVER_BIN)) throw new Error(`the server isn't built: cargo build --release (looked for ${SERVER_BIN})`);
+  return [SERVER_BIN];
 }
 
-function cliCommand(args: string[], backend: Backend = BACKEND): string[] {
-  if (backend === "bun") return ["bun", "--no-install", join(ROOT, "cli.ts"), ...args];
-  return [RUST_BIN, "cli", ...args];
+function cliCommand(args: string[]): string[] {
+  return [SERVER_BIN, "cli", ...args];
 }
 
 // ------------------------------------------------------------------ encodings
@@ -154,7 +139,7 @@ export function decodeJwt(token: string): DecodedJwt {
 // ----------------------------------------------- the server's formats at rest
 //
 // A test arranges state by writing rows, so it writes them in the formats
-// both backends read (docs/DESIGN.md §9.3): what one copy wrote, the other
+// the server reads (docs/DESIGN.md §9.3): what one copy wrote, the other
 // must read during a rolling deploy.
 
 export class Crypt {
@@ -944,7 +929,7 @@ export interface NewSession {
 const PASSWORD = "correct horse battery";
 const hashes = new Map<string, Promise<string>>();
 
-// §9.1's parameters, as either backend hashes.
+// §9.1's parameters, as the server hashes.
 export function hashPassword(password: string): Promise<string> {
   let hash = hashes.get(password);
   if (!hash) {
@@ -1080,9 +1065,8 @@ export class Stack {
 
   // Another copy of the server on the same database, as in a rolling deploy
   // or a restart, with its own environment and services file. Not awaited
-  // healthy: call ready() on it, or read its exit. `backend` starts the other
-  // server in place of the one under test.
-  async spawn(opts: { env?: Record<string, string | undefined>; services?: unknown | null; backend?: Backend } = {}): Promise<ServerProcess> {
+  // healthy: call ready() on it, or read its exit.
+  async spawn(opts: { env?: Record<string, string | undefined>; services?: unknown | null } = {}): Promise<ServerProcess> {
     const port = await freePort();
     const env: Record<string, string | undefined> = { ...this.env, PORT: String(port), ...opts.env };
     if (opts.services !== undefined) {
@@ -1093,7 +1077,7 @@ export class Stack {
         env.SERVICES_FILE = file;
       }
     }
-    const copy = new ServerProcess(serverCommand(opts.backend), env, this.dir, Number(env.PORT));
+    const copy = new ServerProcess(serverCommand(), env, this.dir, Number(env.PORT));
     this.copies.push(copy);
     return copy;
   }
@@ -1121,8 +1105,8 @@ export class Stack {
   }
 
   // The break-glass CLI, run with the server's environment.
-  async cli(args: string[], opts: { stdin?: string; env?: Record<string, string | undefined>; backend?: Backend } = {}): Promise<Exit> {
-    return run(cliCommand(args, opts.backend), { ...this.env, ...opts.env }, this.dir, opts.stdin);
+  async cli(args: string[], opts: { stdin?: string; env?: Record<string, string | undefined> } = {}): Promise<Exit> {
+    return run(cliCommand(args), { ...this.env, ...opts.env }, this.dir, opts.stdin);
   }
 
   // A file in the stack's own directory, for the CLI to read.

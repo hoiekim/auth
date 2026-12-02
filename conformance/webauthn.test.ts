@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { AT, BE, BS, type CborValue, ED, type Edits, encodeCbor, SoftAuthenticator, UP, UV } from "../src/testing/authenticator";
+import { AT, BE, BS, type CborValue, ED, type Edits, encodeCbor, SoftAuthenticator, UP, UV } from "./authenticator";
 import { b64u, type Browser, enabled, errorOf, ID, newId, Stack } from "./harness";
 
 // Passkeys over HTTP (docs/DESIGN.md §7.5, §9.1): registration through

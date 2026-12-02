@@ -733,9 +733,9 @@ CREATE UNLOGGED TABLE throttle (                      -- shared across every cop
 ### 9.1 Credentials
 
 **Passwords**
-- **Hashing:** argon2id with m = 19 MiB, t = 2, p = 1 (OWASP's minimum), through `Bun.password`.
-  - Measured under Bun 1.4.4: **70 ms to hash, 45 ms to verify** on one core.
-  - Bun's default is 64 MiB, a 64 MB container's whole limit, so set the parameters explicitly and **run one hash at a time** (a semaphore). The other requests queue, which caps hashing memory at 19 MiB. On half a CPU a second slot would add no throughput: two hashes would share the same half core and each would take twice as long.
+- **Hashing:** argon2id with m = 19 MiB, t = 2, p = 1, OWASP's minimum (`src/passwords.rs`).
+  - Measured under Bun 1.4.4, which the service first ran on (§16): **70 ms to hash, 45 ms to verify** on one core.
+  - The parameters are set explicitly, and **one hash runs at a time** (a semaphore). The other requests queue, which caps hashing memory at 19 MiB. On half a CPU a second slot would add no throughput: two hashes would share the same half core and each would take twice as long.
 - **Policy** (NIST SP 800-63B): 12–256 characters with no composition rules. Reject passwords found in Have I Been Pwned's k-anonymity range API, or in the deployment's mirror of it (`BREACHED_PASSWORDS_URL`): only 5 hex characters of the SHA-1 leave the host, and a timeout or any other failure to reach it allows the password. Reject the username and the email as passwords.
 - **Unknown users** cost the same as known ones: verify against a dummy hash.
 
@@ -747,8 +747,8 @@ CREATE UNLOGGED TABLE throttle (                      -- shared across every cop
 - The RP ID is the issuer's host (`auth.example.com`), not its parent domain. A compromised sibling subdomain can then never ask for an assertion.
 - `userVerification: "required"`, so a passkey is two factors by itself and skips TOTP. Attestation is `none`.
 - Adding one, the account page offers the device's own authenticator by name (Face ID or Touch ID, an Android phone's fingerprint, face or screen lock, Windows Hello) when the browser says it has one, and a security key or another device beside it. The choice becomes `authenticatorAttachment` and only picks the browser's prompt: under attestation `none` nothing proves which kind made a key, so auth neither records nor checks it.
-- Verification is auth's own (`src/webauthn.ts`), with signatures checked by `node:crypto`, as JWTs are. Attestation being `none`, the attestation statement is never read, and no certificate is parsed.
-  - Keys are EdDSA (Ed25519), ES256 (P-256) or RS256 (2048 to 4096 bits, exponent 65537). A key is refused at registration unless its COSE key type, curve and size match its algorithm, and `node:crypto` accepts it.
+- Verification is auth's own (`src/webauthn.rs`), with signatures checked by ring, as JWTs are, and ES256's by p256 (§16). Attestation being `none`, the attestation statement is never read, and no certificate is parsed.
+  - Keys are EdDSA (Ed25519), ES256 (P-256) or RS256 (2048 to 4096 bits, exponent 65537). A key is refused at registration unless its COSE key type, curve and size match its algorithm, and it holds up as far as a key can be checked without a signature (a P-256 point must be on the curve).
   - CBOR is read by a decoder for the subset WebAuthn uses: definite lengths, no tags or floats, no duplicate map keys. The CBOR a user sends is read only when a signed-in user adds a passkey. A sign-in reads JSON and the fixed-length start of the authenticator data, and checks the signature against the key auth stored.
 
 **Recovery codes:** 10 codes of 24 base32 characters (120 bits), shown as six groups of four. NIST SP 800-63B §5.1.2.2 asks for a salted password hash only for look-up secrets under 112 bits, so at this length a code is stored and found like an app password: by its SHA-256, in one indexed lookup scoped to the account. An attempt costs the same whether or not the account exists and however many codes it has left, and it never reaches the hashing semaphore. Each code is usable once; using one is audited and emailed.
@@ -809,7 +809,7 @@ CREATE UNLOGGED TABLE throttle (                      -- shared across every cop
   - `pg_hba.conf` limits auth's role to the network auth runs on.
   - No app's role can connect to auth's database.
 - **Client secrets:** 32 random bytes, SHA-256 stored, two live at once while one is rotated. A registered client's are made on the admin page, a services file client's with the CLI, which can make either (§6.2); each is shown once and put into the app's environment.
-- **Logging:** the logs never carry a password, code, token, secret, `Authorization` header or cookie. This is enforced by one request logger that prints the method, a route name, the status and the timing, and nothing else (`src/server.ts`).
+- **Logging:** the logs never carry a password, code, token, secret, `Authorization` header or cookie. This is enforced by one request logger that prints the method, a route name, the status and the timing, and nothing else (`src/server.rs`).
 
 ### 9.4 Abuse controls
 
@@ -841,7 +841,7 @@ Counters live in the `throttle` table, so every copy shares them and a restart d
 | CSRF and clickjacking | §9.2 |
 | Cookie tossing from a sibling subdomain | `__Host-` cookies at auth and in every app |
 | A compromised app | It can mint nothing, read nothing of auth's beyond its own service's users, and change access only for its own service. Rotate its client secret. |
-| A compromised auth image | Every integrated app falls. So: no runtime dependencies in the Bun server, a short reviewed list in the Rust one (§16); an image run by digest (§11), either the deployment's own reviewed pin or the digest CD's run posts to its deploy hook, so that pushing over a tag changes nothing (a hook that pulls `latest` gives this up, and makes the registry credential as sensitive as merge rights); MFA on `auth:admin`; and an alert on every access change for `auth` and on every break-glass use. |
+| A compromised auth image | Every integrated app falls. So: a short reviewed list of dependencies (§16); an image run by digest (§11), either the deployment's own reviewed pin or the digest CD's run posts to its deploy hook, so that pushing over a tag changes nothing (a hook that pulls `latest` gives this up, and makes the registry credential as sensitive as merge rights); MFA on `auth:admin`; and an alert on every access change for `auth` and on every break-glass use. |
 | Database read by a third party | §9.3 |
 | An app password sent before TLS on a password-only protocol | The server refuses AUTH before TLS on every port (§12.4) |
 | A malicious admin, or a mistake | Audit log, an alert on admin actions, A5 needing an out-of-band check. A change to a service, which can add a redirect URI and make a secret, needs a recent sign-in with a second factor, and its alert names each redirect URI it adds; a service in the services file is out of an admin's reach while the file declares it, and a held copy that takes over once the file no longer does is alerted (§6.2). |
@@ -856,7 +856,7 @@ Counters live in the `throttle` table, so every copy shares them and a restart d
 
 **Keep the tools that repair auth outside it.** A deployment's deploy pipeline must not need an auth sign-in, or a broken auth release couldn't deploy its own fix. At least one way into its monitoring and logs must also work without auth, or an auth outage couldn't even be seen.
 
-**Break-glass CLI**, run inside a running auth container by whoever can reach it, so it works whichever copy is up. It is `auth cli` in the published image, and `bun cli.ts` in the Bun server's (§16):
+**Break-glass CLI**, run inside a running auth container by whoever can reach it, so it works whichever copy is up. It is `auth cli` in the image (§16):
 
 ```sh
 auth cli user create --username alice --email alice@example.com --access auth:admin
@@ -884,8 +884,8 @@ Every change the CLI makes to users, access, client secrets, encryption or impor
 | SSO into a second app | two redirects and one back-channel call, about 30–80 ms on the server side |
 
 **Resources**
-- **Memory and CPU:** designed for a 64 MB limit and half a CPU. Measured under Bun 1.4.4 at that limit, the memory the kernel can't reclaim is 9–13 MiB at rest and peaked at 33 MiB during bursts of 40 concurrent sign-ins, under an 85% alarm line of 54 MB; one argon2id hash is 19 MiB of that (§9.1). RSS reads higher, 40–60 MB, because it counts the Bun binary's file-backed pages, which the kernel can drop. A deployment that expects bursts of sign-ins should measure its peak and raise the limit if needed.
-- **Request bodies:** at most 64 KiB each, nested at most 64 levels (§9.4). A body costs more than its size while it is answered: in the Rust server a parsed JSON value is 72 bytes, so a 64 KiB body of small values takes up to 4.5 MiB while it is parsed and about 2 MiB after, and 16 at once would fill 64 MB. So the Rust server answers bodies within a budget of 256 KiB at a time, counted by size: a body that would pass it waits, in order of arrival, until an earlier one has been answered. The answers are the same, only later. A handler that waits on the password hasher or the breached-password check lets go of its body first, keeping only the fields it reads, so sign-ins queued for the hasher hold up no other request. The Bun server's values are smaller: it answered 16 such bodies at once, beside a burst of sign-ins, in 53 MiB.
+- **Memory and CPU:** designed for a 64 MB limit and half a CPU. Measured with no limit, around five rounds of 40 concurrent password sign-ins, the server's RSS was 9 MiB at rest and 31 MiB after, 22 MiB of it anonymous, mostly the one 19 MiB argon2id work area it keeps for the next hash (§9.1). A deployment that expects bursts of sign-ins should measure its peak and raise the limit if needed.
+- **Request bodies:** at most 64 KiB each, nested at most 64 levels (§9.4). A body costs more than its size while it is answered: a parsed JSON value is 72 bytes, so a 64 KiB body of small values takes up to 4.5 MiB while it is parsed and about 2 MiB after, and 16 at once would fill 64 MB. So the server answers bodies within a budget of 256 KiB at a time, counted by size: a body that would pass it waits, in order of arrival, until an earlier one has been answered. The answers are the same, only later. A handler that waits on the password hasher or the breached-password check lets go of its body first, keeping only the fields it reads, so sign-ins queued for the hasher hold up no other request.
 - **Database load** is dominated by refreshes, one per active session per 10 minutes. At 50 active sessions that is about 0.1 queries per second. The pool is 5 connections.
 - **Services** are kept in each copy and checked against their revision once per request (§6.2): one single-row read, skipped by health checks and static files. A change reloads them in one query.
 - **The apps** gain a small client and a JWKS of a few hundred bytes. They lose their password hashing, so peak memory falls.
@@ -894,7 +894,7 @@ Every change the CLI makes to users, access, client secrets, encryption or impor
 
 `docs/DEPLOYMENT.md` is the guide. What the design asks of every deployment:
 
-- **Image.** CD publishes it, the Rust server's (§16), from `main` once CI passes and, when the repository names a deploy hook (`DEPLOY_URL`), posts the pushed image's digest to that hook to deploy. A deployment either follows releases through such a hook, so that a merge here is a release to it, or runs the image **pinned by digest** and moves the pin through a change it reviews, so that a push to this repo can't reach it on its own. Either way it runs an image by digest, never by a tag someone could push over.
+- **Image.** CD publishes it from `main` once CI passes and, when the repository names a deploy hook (`DEPLOY_URL`), posts the pushed image's digest to that hook to deploy. A deployment either follows releases through such a hook, so that a merge here is a release to it, or runs the image **pinned by digest** and moves the pin through a change it reviews, so that a push to this repo can't reach it on its own. Either way it runs an image by digest, never by a tag someone could push over.
 - **Runtime.**
   - One container behind a TLS-terminating proxy that sets `X-Real-IP` from the connecting address. No ports published on the host.
   - 64 MB and half a CPU (§10).
@@ -999,7 +999,7 @@ An app that sends mail through a mail server, or a job that writes to another ap
 4. **Password-only protocols:** users create app passwords, and then a cutover date turns off the old local passwords.
 5. **Clean up:** remove local sign-in code, password columns and flags, one release after nothing has used the fallbacks (the app's own count of local sign-ins is 0).
 
-**Moving existing users.** For a handful of people, create their accounts with the CLI and let auth email each one an activation link (set a password, enroll TOTP). That is simpler and safer than importing hashes. For more users, import their existing password hashes as a one-off: `Bun.password.verify` reads argon2id and bcrypt PHC strings and re-hashes to argon2id at the first sign-in. Note that bcrypt reads only the first 72 bytes of a password, and some apps truncate before hashing; an import has to verify the way the source app hashed, so a bcrypt hash is verified against the first 72 bytes. An imported hash is verified at its own cost until that first sign-in, behind the same hashing slot, so only hashes within §9.1's budget are taken: argon2id, argon2i or argon2d with at most m = 19 MiB, t = 3 and p = 4, or bcrypt with a cost of at most 12. A hash that costs more is refused, like any other problem; left out of the line, it gives its user an activation link instead. `auth cli import users <file>` reads one JSON object per line, `{"username", "email", "name"?, "email_verified"?, "password_hash"?, "access"?: {"<service>": "<role>"}}`. A user without a password hash gets an activation link, as with `user create`.
+**Moving existing users.** For a handful of people, create their accounts with the CLI and let auth email each one an activation link (set a password, enroll TOTP). That is simpler and safer than importing hashes. For more users, import their existing password hashes as a one-off: auth reads argon2id and bcrypt PHC strings and re-hashes to argon2id at the first sign-in. Note that bcrypt reads only the first 72 bytes of a password, and some apps truncate before hashing; an import has to verify the way the source app hashed, so a bcrypt hash is verified against the first 72 bytes. An imported hash is verified at its own cost until that first sign-in, behind the same hashing slot, so only hashes within §9.1's budget are taken: argon2id, argon2i or argon2d with at most m = 19 MiB, t = 3 and p = 4, or bcrypt with a cost of at most 12. A hash that costs more is refused, like any other problem; left out of the line, it gives its user an activation link instead. `auth cli import users <file>` reads one JSON object per line, `{"username", "email", "name"?, "email_verified"?, "password_hash"?, "access"?: {"<service>": "<role>"}}`. A user without a password hash gets an activation link, as with `user create`.
 
 Both imports are all or nothing: every line is checked first, every problem is listed by line number without echoing a hash, and nothing is written unless all pass. An import takes at most 10,000 lines and 8 MB, and an owner holds at most 100 live API keys, as when they create their own. `--dry-run` stops after the checks, and `-` in place of the file reads standard input, so a file on the operator's machine can be piped into `docker exec -i`. Each imported row is audited as `host-cli`.
 
@@ -1022,7 +1022,7 @@ Both imports are all or nothing: every line is checked first, every problem is l
 
 **The cost of building it** is owning security-critical code. That is contained by:
 - the narrow scope (§7.2's "not implemented" list);
-- no runtime dependencies in the Bun server: Bun's built-ins cover SQL, HTTP and crypto, and WebAuthn verification is auth's own (§9.1); the Rust server has a short list of widely used crates in their place (§16);
+- a short list of widely used crates for SQL, HTTP, TLS and cryptography (§16), with WebAuthn verification auth's own (§9.1);
 - standard formats, so off-the-shelf conformance tests apply (the OpenID Foundation's Basic OP test plan);
 - review on every change (`docs/agents/auth-reviewer.md`).
 
@@ -1031,51 +1031,39 @@ Both imports are all or nothing: every line is checked first, every problem is l
 1. **Federation with outside identity providers** (sign in with an existing OIDC provider) is a non-goal for v1. What would make it a goal?
 2. **Groups shared across services** (a group such as "Support" that several apps give roles to) are a non-goal; an app's own groups are its own (§12.6). What signal would show that shared groups are needed: the same people granted the same roles in several apps, again and again?
 
-## 16. Implementations
+## 16. Implementation
 
-The service is written twice, to the one contract this document is:
+The service is one Rust binary: `auth` serves, `auth cli <command>` is the
+break-glass CLI (§9.6), and `auth healthcheck` is its image's health check.
+The migrations in `src/migrations` and the pages' assets in `src/assets` are
+built into it.
 
-- `src/`: TypeScript on Bun, with no runtime dependencies (§14). Its
-  break-glass CLI is `bun cli.ts`.
-- `rust/`: Rust, one binary. `auth` serves, `auth cli <command>` is the
-  break-glass CLI (§9.6), and `auth healthcheck` is its image's health check.
+**Held to its behaviour.** `conformance/` starts the server as a process and
+reaches it only over HTTP, SMTP, the CLI and Postgres: statuses, error texts,
+headers, cookies, redirects, pages, rows, audit entries, events, emails,
+alerts and log lines.
 
-**Either server, one deployment.** Both read the same environment (§11) and
-services file, and use the same database: the migrations in
-`src/migrations` and the pages' assets in `src/assets` are the one copy
-each applies and serves (the Rust binary has them built in). Everything
-either stores or hands out has one format: the password hashes (§9.1), the
-ciphertexts with their key versions (§9.3), sealed cookies and CSRF tokens
-(§9.2), signing keys and tokens (§7.3), the SHA-256 lookups, and the
-advisory-lock and rate-limit keys. Copies of each can run side by side on
-one database, so a deployment moves from one to the other, and back, with
-an ordinary rolling deploy.
+**What it kept from Bun.** The service was first written in TypeScript on
+Bun, and some of its behaviour came from that runtime rather than from its
+own code: how `DATABASE_URL` is read (`docs/DEPLOYMENT.md` §3: which
+parameters are the client's, which go to Postgres, `sslmode`, the `PG*`
+variables), which TLS certificates are accepted (OpenSSL's rules), how JSON
+and CBOR text are read (`JSON.parse`, `TextDecoder`), and how lengths are
+counted (UTF-16 units). The server reproduces those, so a deployment's
+configuration and what apps send keep their meaning.
+`tests/database_urls.json` records Bun's reading of each `DATABASE_URL`
+case; it is now edited by hand, and the server's tests check its reading
+against it. One exception is deliberate: JSON nested more than 64 levels
+deep is not read, in a body, a file, an import line or a token (§9.4),
+though `JSON.parse` takes any depth. A 64 KiB body nested 32,000 levels deep
+would hold 9 MiB while it was answered, and a burst of them would take the
+server past the 64 MB limit (§10).
 
-**Held to the same behaviour.** `conformance/` starts a server as a process
-and reaches it only over HTTP, SMTP, the CLI and Postgres, so the same tests
-run against either (`AUTH_BACKEND`): statuses, error texts, headers,
-cookies, redirects, pages, rows, audit entries, events, emails, alerts and
-log lines. `conformance/mixed.test.ts` runs a copy of each on one database,
-both ways. Some of the Bun server's behaviour comes from its runtime rather
-than from `src/`: how `DATABASE_URL` is read (`docs/DEPLOYMENT.md` §3:
-which parameters are the client's, which go to Postgres, `sslmode`, the
-`PG*` variables), which TLS certificates are accepted (OpenSSL's rules), and
-how JSON and CBOR text are read (`JSON.parse`, `TextDecoder`).
-The Rust server reproduces those too. `rust/tests/database_urls.json`
-records Bun's reading of each case, CI checks that the Bun it runs still
-reads them so, and the Rust server's tests check its own reading against
-them. One exception is deliberate: JSON nested more than 64 levels deep is
-read by neither, in a body, a file, an import line or a token (§9.4), though
-`JSON.parse` takes any depth. A 64 KiB body nested 32,000 levels deep held
-2 MiB in the Bun server and 9 MiB in the Rust one while it was answered, and
-a burst of them took either past the 64 MB limit (§10). A change to
-behaviour is made in both, with a test both pass.
+**Dependencies.** With no runtime's built-ins to lean on, the server has
+crates in their place. These are all of `Cargo.toml`'s, which change
+together with this list:
 
-**Dependencies.** The Rust server has no runtime's built-ins to lean on, so
-it has crates in their place. These are all of `rust/Cargo.toml`'s, which
-change together with this list:
-
-| What Bun gives the Bun server | Crates |
+| What they give | Crates |
 |---|---|
 | The async runtime and HTTP/1.1 server | tokio, hyper, hyper-util, http-body-util, bytes |
 | SQL and the pool of §10 | tokio-postgres, deadpool-postgres |
@@ -1087,40 +1075,39 @@ change together with this list:
 | Dates, JSON, URLs and their encodings | chrono, serde_json, url, form_urlencoded, percent-encoding, base64 |
 
 `Cargo.lock` pins every one, and what they pull in, and the image builds
-with `--locked`. A deployment that runs the Rust image trusts that list where
-§9.5 has the Bun image trust none.
+with `--locked`. A deployment that runs the image trusts that list (§9.5).
 
-**What a deployment sees differ.**
-- The CLI's name, in its commands and in the messages that name it.
-- The image: `rust/Dockerfile` builds one binary onto `debian:bookworm-slim`,
-  run as `nobody`, its `HEALTHCHECK` `auth healthcheck`. CD publishes this
-  image, not the Bun one, which a deployment that wants it builds from
-  `Dockerfile` (`docs/DEPLOYMENT.md`).
-- Memory. Measured alike, with no limit, around five rounds of 40
-  concurrent password sign-ins: the Rust server's RSS was 9 MiB at rest and
-  31 MiB after, 22 MiB of it anonymous, mostly the one 19 MiB argon2id
-  work area it keeps for the next hash; the Bun server's was 40 MiB at rest
-  and 92 MiB after (58 MiB anonymous), 53 MiB a few seconds later. Under a
-  burst of large request bodies the Rust server answers them in turn,
-  within its body budget (§10), where the Bun server takes them all at once.
-- A `.env` file: Bun reads one in its working directory; the Rust server
-  reads its environment alone.
-- In `DATABASE_URL`: `prepare=false`, which turns off the Bun client's
-  prepared statements, is read past by the Rust server, which always
-  prepares; and the Rust server can't read an `sslkey` encrypted under
-  `sslpassword`, or reach a Unix socket not named `.s.PGSQL.<port>`. In TLS: a
-  certificate issued by a trusted CA but itself marked as a CA is accepted
-  by the Bun server and refused by the Rust one.
+**From a Bun image.** Older images ran the service on Bun. Everything either
+stores or hands out has one format: the password hashes (§9.1), the
+ciphertexts with their key versions (§9.3), sealed cookies and CSRF tokens
+(§9.2), signing keys and tokens (§7.3), the SHA-256 lookups, and the
+advisory-lock and rate-limit keys. So a deployment moves from a Bun image to
+the current one with an ordinary rolling deploy (`docs/DEPLOYMENT.md` §2),
+copies of each serving side by side on one database. What it sees differ:
+- The CLI's name, `auth cli` where it was `bun cli.ts`, in its commands and
+  in the messages that name it.
+- The image: one binary onto `debian:bookworm-slim`, run as `nobody`, its
+  `HEALTHCHECK` `auth healthcheck`.
+- Memory. Measured alike, around five rounds of 40 concurrent password
+  sign-ins, the Bun image's RSS was 40 MiB at rest and 92 MiB after (58 MiB
+  anonymous), 53 MiB a few seconds later, against the 9 and 31 MiB of §10.
+  Under a burst of large request bodies the server answers them in turn,
+  within its body budget (§10), where the Bun image took them all at once.
+- A `.env` file: Bun read one in its working directory; the server reads
+  its environment alone.
+- In `DATABASE_URL`: `prepare=false`, which turned off the Bun client's
+  prepared statements, is read past, as the server always prepares; and the
+  server can't read an `sslkey` encrypted under `sslpassword`, or reach a
+  Unix socket not named `.s.PGSQL.<port>`. In TLS: a certificate issued by a
+  trusted CA but itself marked as a CA was accepted on Bun and is refused.
 - Where the HTTP parsers differ underneath (§9.4's limits and §7.7's
-  framing hold for both): requests pipelined into one packet go unanswered
-  by the Bun server and are answered in order by the Rust one; an HTTP
-  version other than 1.0 or 1.1, or lines ended by a bare LF, are `505`
-  from the Bun server, where the Rust server answers `400` to the version
-  and reads the bare LF; a DEL in a header value is read by the Bun server
-  and `400` from the Rust one; an HTTP/2 preface is `400` from the Bun
-  server and closed unanswered by the Rust one; and a body with both a
-  `Content-Length` and chunked coding is `400` from the Bun server, while
-  the Rust server reads it chunked and closes the connection after
-  answering, which leaves nothing on it to smuggle. The Bun server's
-  timeout ticks every few seconds, so it closes a stalled connection after
-  8 to 13 seconds; the Rust server after 10.
+  framing hold for both): requests pipelined into one packet went unanswered
+  on Bun and are answered in order; an HTTP version other than 1.0 or 1.1,
+  or lines ended by a bare LF, were `505` on Bun, where the server answers
+  `400` to the version and reads the bare LF; a DEL in a header value was
+  read on Bun and is `400`; an HTTP/2 preface was `400` on Bun and is closed
+  unanswered; and a body with both a `Content-Length` and chunked coding was
+  `400` on Bun, while the server reads it chunked and closes the connection
+  after answering, which leaves nothing on it to smuggle. Bun's timeout
+  ticked every few seconds, so it closed a stalled connection after 8 to 13
+  seconds; the server does after 10.

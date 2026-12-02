@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { SoftAuthenticator, UP, type Edits } from "../src/testing/authenticator";
+import { SoftAuthenticator, UP, type Edits } from "./authenticator";
 import { API_CSP, b64u, backChannel, CLI, enabled, nest, randomToken, SECURITY_HEADERS, sha256, signInTo, Stack, totp, type Browser, type TestUser } from "./harness";
 
 // Signing in at auth's own pages (docs/DESIGN.md §7.1, §9.1, §9.2, §9.4): the
@@ -1699,7 +1699,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("sign-ins padded to 64 KiB, queued on the password hasher, hold up no other request with a body", async () => {
       // Each names no account, so each waits its turn on the one hash slot;
-      // the Rust server lets go of the body first (DESIGN §10). The small
+      // the server lets go of the body first (DESIGN §10). The small
       // request goes once the first is answered, so the rest are queued
       // however fast this machine hashes.
       const browsers = Array.from({ length: 24 }, () => stack.browser());
@@ -1727,7 +1727,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("a burst of the largest bodies is answered, each as it would be alone", async () => {
       // 64 KiB each, of small objects: the shape that costs a parser the
-      // most, which the Rust server takes in turn (DESIGN §10).
+      // most, which the server takes in turn (DESIGN §10).
       const body = `{"response":[${Array.from({ length: Math.floor((64 * 1024 - 16) / 8) }, () => '{"a":0}').join(",")}]}`;
       expect(body.length).toBeGreaterThan(63 * 1024);
       expect(body.length).toBeLessThanOrEqual(64 * 1024);
