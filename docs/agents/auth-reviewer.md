@@ -102,6 +102,8 @@ If the PR is "add TOTP enrolment" and the diff also touches an unrelated README 
 
 For every line the diff DELETES or replaces, name the invariant it enforced. Search the new code for where that invariant is re-established. If you can't find it, that's a finding. In this repo the invariant is usually a check — a comparison, an expiry, a scope filter, a rate limit, a re-authentication gate — and a deleted check with no replacement is HIGH.
 
+**A deleted test is a removed behavior too.** For every test file or `describe` block the diff deletes, list what its assertions held (each scenario, each property of a fixture or asset) and find where each one is asserted again. A file moved, ported or retired with the code it tested counts. An assertion with no new home is a finding: MED when it covered a published contract (§F15) or a refusal (§D), LOW otherwise. The fix ports it, or the PR body says why it no longer applies. Without this, a test that leaves with its implementation leaves a contract nothing checks, and the suite stays green.
+
 ### D. Test coverage
 
 - Was the new code tested? If not, why not.
