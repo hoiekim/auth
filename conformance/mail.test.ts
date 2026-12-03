@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { SoftAuthenticator } from "./authenticator";
-import { Browser, enabled, fromBase32, linkIn, newId, Stack, totp, waitFor, type Mail, type ServerProcess, type TestUser } from "./harness";
+import { Browser, enabled, fromBase32, linkIn, newId, refusedAlert, Stack, totp, waitFor, type Mail, type ServerProcess, type TestUser } from "./harness";
 
 // The emails auth sends and how it sends them (docs/DESIGN.md §9.1, §11;
 // docs/DEPLOYMENT.md §3): every message in full, the SMTP conversation as a
@@ -484,7 +484,8 @@ describe.skipIf(!enabled)("email", () => {
 describe.skipIf(!enabled)("alerts", () => {
   let stack: Stack;
   let admin: { user: TestUser; browser: Browser };
-  // A webhook of the test's own, which keeps every request whole.
+  // A webhook of the test's own, which keeps every request whole and checks
+  // it as a chat webhook does.
   const received: { method: string; path: string; contentType: string | null; body: string }[] = [];
   let answer: (path: string) => Response = () => new Response(null, { status: 200 });
   let hook: ReturnType<typeof Bun.serve>;
@@ -494,8 +495,9 @@ describe.skipIf(!enabled)("alerts", () => {
       hostname: "127.0.0.1",
       fetch: async (req) => {
         const url = new URL(req.url);
-        received.push({ method: req.method, path: url.pathname, contentType: req.headers.get("Content-Type"), body: await req.text() });
-        return answer(url.pathname);
+        const request = { method: req.method, path: url.pathname, contentType: req.headers.get("Content-Type"), body: await req.text() };
+        received.push(request);
+        return refusedAlert(request.method, request.path, request.contentType, request.body) ?? answer(url.pathname);
       },
     });
     stack = await Stack.start();
