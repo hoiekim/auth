@@ -79,8 +79,9 @@ What no check sees, on purpose:
   `checkRawAnswers` skips it (one test sends `Expect: 100-continue`);
 - an answer cut short: what a raw read holds only part of the head of,
   because the connection closed or the wait ran out first;
-- a redirect `fetch` follows by itself, when a `checked` call does not say
-  `redirect: "manual"`: only the last answer is checked;
+- the answers before the last of a redirect chain, when a `checked` call
+  asks to follow it (`redirect: "follow"`; no test does): only the last
+  answer is checked;
 - `auth healthcheck`, the image's health check, which reads `/healthz`
   itself; no test runs it.
 

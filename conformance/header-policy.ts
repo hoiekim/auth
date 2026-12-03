@@ -368,9 +368,12 @@ export function checkResponse(res: Response, init: { method?: string; headers?: 
   return res;
 }
 
-/** fetch, with the answer checked. It never follows a redirect unless asked to. */
+/**
+ * fetch, with the answer checked. It never follows a redirect unless asked to
+ * (`redirect: "follow"`), so the 3xx itself is what gets checked.
+ */
 export async function checked(url: string | URL, init: RequestInit = {}): Promise<Response> {
-  return checkResponse(await fetch(url, init), init);
+  return checkResponse(await fetch(url, { redirect: "manual", ...init }), init);
 }
 
 interface RawRequest {
