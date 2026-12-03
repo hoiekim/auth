@@ -364,7 +364,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         await expectError(await raw(browser, body, "application/json"), 400, "invalid_request", "The body must be a JSON object.");
       });
 
-      // Read as JSON.parse reads it, in both servers, to 64 levels (DESIGN §9.4).
+      // Read as JSON.parse reads it, to 64 levels (DESIGN §9.4).
       test("nesting to 64 levels is read, and what isn't asked for is ignored; deeper is not JSON", async () => {
         const { browser } = await signedIn("deep");
         // The body is a level, and each array another.

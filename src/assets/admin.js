@@ -10,7 +10,7 @@
   var csrf = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
   // How the break-glass CLI is called where this page was served from.
   var cliMeta = document.querySelector('meta[name="cli"]');
-  var cli = (cliMeta && cliMeta.getAttribute("content")) || "bun cli.ts";
+  var cli = (cliMeta && cliMeta.getAttribute("content")) || "auth cli";
   var services = [];
   var me = null;
 

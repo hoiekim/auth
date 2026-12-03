@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { SoftAuthenticator, UP, type Edits } from "../src/testing/authenticator";
+import { SoftAuthenticator, UP, type Edits } from "./authenticator";
 import { API_CSP, b64u, backChannel, CLI, enabled, nest, randomToken, SECURITY_HEADERS, sha256, signInTo, Stack, totp, type Browser, type TestUser } from "./harness";
 
 // Signing in at auth's own pages (docs/DESIGN.md §7.1, §9.1, §9.2, §9.4): the
@@ -341,6 +341,34 @@ describe.skipIf(!enabled)("signing in", () => {
       expect(res.headers.get("Content-Type")).toBe("image/x-icon");
       expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
       expect(Buffer.from(await res.arrayBuffer()).equals(readFileSync(join(ASSET_DIR, "favicon.ico")))).toBe(true);
+    });
+
+    const served = async (path: string): Promise<Uint8Array> => new Uint8Array(await (await fetch(`${stack.url}${path}`)).arrayBuffer());
+
+    test("the favicon has 16, 32 and 48 px layers", async () => {
+      const body = await served("/favicon.ico");
+      const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+      // ICONDIR: reserved 0, type 1 (icon), then one 16-byte entry per layer
+      // whose first byte is its width.
+      expect([view.getUint16(0, true), view.getUint16(2, true)]).toEqual([0, 1]);
+      const count = view.getUint16(4, true);
+      const widths = Array.from({ length: count }, (_, i) => body[6 + 16 * i]);
+      expect(widths.sort((a, b) => a! - b!)).toEqual([16, 32, 48]);
+    });
+
+    test("the SVG icon is SVG, with no style or script for a CSP to refuse", async () => {
+      const text = new TextDecoder().decode(await served("/assets/icon.svg"));
+      expect(text.startsWith("<svg ")).toBe(true);
+      expect(text).not.toMatch(/<style|<script|\son\w+=|href=/i);
+    });
+
+    test("the apple-touch-icon is a 180 px PNG", async () => {
+      const body = await served("/assets/apple-touch-icon.png");
+      expect(Array.from(body.slice(0, 8))).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+      const view = new DataView(body.buffer, body.byteOffset, body.byteLength);
+      // IHDR's width and height follow the 8-byte signature and the chunk's
+      // 8-byte length and type.
+      expect([view.getUint32(16), view.getUint32(20)]).toEqual([180, 180]);
     });
 
     test.each(["nope.js", "STYLE.CSS", "style.css.map", "favicon.png", "index.html", "style"])("/assets/%s is a JSON 404", async (name) => {
@@ -1699,7 +1727,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("sign-ins padded to 64 KiB, queued on the password hasher, hold up no other request with a body", async () => {
       // Each names no account, so each waits its turn on the one hash slot;
-      // the Rust server lets go of the body first (DESIGN §10). The small
+      // the server lets go of the body first (DESIGN §10). The small
       // request goes once the first is answered, so the rest are queued
       // however fast this machine hashes.
       const browsers = Array.from({ length: 24 }, () => stack.browser());
@@ -1727,7 +1755,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("a burst of the largest bodies is answered, each as it would be alone", async () => {
       // 64 KiB each, of small objects: the shape that costs a parser the
-      // most, which the Rust server takes in turn (DESIGN §10).
+      // most, which the server takes in turn (DESIGN §10).
       const body = `{"response":[${Array.from({ length: Math.floor((64 * 1024 - 16) / 8) }, () => '{"a":0}').join(",")}]}`;
       expect(body.length).toBeGreaterThan(63 * 1024);
       expect(body.length).toBeLessThanOrEqual(64 * 1024);

@@ -6,11 +6,10 @@
   "type": "module",
   "packageManager": "bun@1.4.4",
   "scripts": {
-    "dev": "bun --watch src/index.ts",
-    "start": "bun src/index.ts",
+    "dev": "cargo run",
+    "start": "cargo run --release --locked",
     "typecheck": "tsc --noEmit",
-    "test": "bun test",
-    "test:rust": "cargo build --release --locked --manifest-path rust/Cargo.toml && AUTH_BACKEND=rust bun test conformance"
+    "test": "cargo test --release --locked && cargo build --release --locked && bun test"
   },
   "devDependencies": {
     "@types/bun": "^1.4.2",

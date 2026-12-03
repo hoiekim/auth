@@ -1,47 +1,36 @@
-# The production image (docs/DEPLOYMENT.md). The server runs from source:
-# there is no bundle step, so nothing in it is decided at build time.
-# Configuration comes from the environment only; no .env file is copied in.
+# The production image (docs/DEPLOYMENT.md §1):
+#
+#   docker build -t auth .
+#
+# Configuration comes from the environment only; nothing is copied in.
 
-# The Bun version pinned by `packageManager` in package.json.
-FROM oven/bun:1.4.4 AS builder
+# The Rust version rust-toolchain.toml pins.
+FROM rust:1.97.0-slim-bookworm AS builder
 
 WORKDIR /app
 
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile
-
-COPY tsconfig.json cli.ts ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src
-COPY client client
-# Typechecked with the rest; its tests need Postgres and a server, and skip here.
-COPY conformance conformance
+COPY tests tests
 
-# The database tests skip here (no TEST_DATABASE_URL); CI runs them, and CD
-# publishes only commits whose CI passed.
-RUN bun run typecheck
-RUN bun test
-RUN find src -name '*.test.ts' -delete && rm -r src/testing
+# --locked: the dependencies are exactly those of Cargo.lock.
+RUN cargo test --release --locked
+RUN cargo build --release --locked
 
-FROM oven/bun:1.4.4-slim
+FROM debian:bookworm-slim
 
-WORKDIR /app
+# Owned by root: the server, running as nobody, can read its binary but not
+# change it. The one file is the server, the break-glass CLI (docs/DESIGN.md
+# §9.6: `auth cli help` in a running container) and the health check.
+COPY --from=builder /app/target/release/auth /usr/local/bin/auth
 
-# Owned by root: the server, running as bun, can read its code but not change it.
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production
-COPY --from=builder /app/src src
-# The break-glass CLI (docs/DESIGN.md §9.6): `bun cli.ts help` in a running container.
-COPY --from=builder /app/cli.ts cli.ts
-
-USER bun
+USER 65534:65534
 
 ENV PORT=3000
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
-  CMD ["bun", "-e", "const r = await fetch(`http://localhost:${process.env.PORT}/healthz`); process.exit(r.ok ? 0 : 1)"]
+  CMD ["auth", "healthcheck"]
 
-# Exec form, so bun is PID 1 and receives the SIGTERM a deploy sends.
-# --no-install: an import that isn't in node_modules fails instead of being
-# fetched from the registry at run time.
-CMD ["bun", "--no-install", "src/index.ts"]
+# Exec form, so auth is PID 1 and receives the SIGTERM a deploy sends.
+CMD ["auth"]

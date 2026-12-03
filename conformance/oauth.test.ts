@@ -478,7 +478,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         expect(loc.searchParams.get("code")).toMatch(CODE);
         const long = "s".repeat(1025);
         await expectBack(await go(browser, valid({ state: long })), "invalid_request", "state is at most 1024 characters.", long);
-        // Counted in UTF-16 units, as both servers count every length.
+        // Counted in UTF-16 units, as the server counts every length.
         await expectBack(await go(browser, valid({ state: "\u{1f600}".repeat(513) })), "invalid_request", "state is at most 1024 characters.", "\u{1f600}".repeat(513));
         expect(new URL((await go(browser, valid({ state: "\u{1f600}".repeat(512) }))).headers.get("Location")!).searchParams.get("code")).toMatch(CODE);
       });

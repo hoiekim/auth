@@ -313,8 +313,7 @@ describe.skipIf(!enabled)("the server process", () => {
       expect(statuses(data)).toEqual([200, 404]);
     });
 
-    // Bun closes on a timer that ticks every few seconds, so after 8 to 13
-    // seconds; the Rust server after 10.
+    // The server closes it after 10 seconds.
     test("a connection that doesn't finish its request is closed unanswered after about ten seconds", async () => {
       const stalled: [string, Step[]][] = [
         ["idle after an answer", [`GET /healthz HTTP/1.1\r\n${H}\r\n`]],
