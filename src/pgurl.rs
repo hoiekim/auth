@@ -411,7 +411,7 @@ mod tests {
                     })
                 }
             };
-            assert_eq!(got, case["bun"], "{url} with {env:?}");
+            assert_eq!(got, case["expected"], "{url} with {env:?}");
         }
     }
 
