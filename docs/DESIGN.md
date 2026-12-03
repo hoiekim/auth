@@ -512,7 +512,7 @@ auth.logoutUrl(postLogoutRedirect?)
 
 ## 8. Data model
 
-A database and a role of auth's own. Plain SQL migrations (`src/migrations`, recorded in `schema_migrations`) run at boot under `pg_advisory_lock`, each one expand-only, so a copy still running the previous image keeps working while a rolling deploy replaces it. The tables below leave out the plain indexes for foreign keys and lookups, which are in the migrations.
+A database and a role of auth's own. Plain SQL migrations (`src/migrations`, recorded in `schema_migrations`) run at boot under a session advisory lock, each one expand-only, so a copy still running the previous image keeps working while a rolling deploy replaces it. The lock is held on a connection of its own that never goes back to the pool, so however the migration ends (an error, a panic, a stop) the session ends and the lock with it; that session also asks Postgres for TCP keepalives and a user timeout, so a copy whose host vanished loses the lock within about a minute instead of the operating system's two hours. A copy asks for the lock once a second rather than queueing for it, logs `migrate: waiting for the migration lock, held by Postgres backend <pid>` every ten seconds while it waits, and after a minute gives up and starts over (`MigrationLockTimeout`); the CLI fails with that error instead. The tables below leave out the plain indexes for foreign keys and lookups, which are in the migrations.
 
 ```sql
 CREATE TABLE users (
