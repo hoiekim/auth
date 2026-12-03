@@ -1,16 +1,16 @@
-//! JSON read as `JSON.parse` reads it, as the service read it on Bun
-//! (docs/DESIGN.md §16): a request body, the services file, a token's parts,
-//! WebAuthn's client data, an import line. Stricter readers would refuse what
-//! the service has always taken:
+//! JSON read as JavaScript's `JSON.parse` reads it (docs/DESIGN.md §16): a
+//! request body, the services file, a token's parts, WebAuthn's client data,
+//! an import line. Stricter readers would refuse what the service has always
+//! taken:
 //!
-//! - nesting is capped at `MAX_DEPTH` levels, as the service capped it on
-//!   Bun: deeper, the text isn't read as JSON at all. A 64 KiB body could
-//!   otherwise nest 32,000 levels, and hold megabytes while it is answered;
+//! - nesting is capped at `MAX_DEPTH` levels: deeper, the text isn't read as
+//!   JSON at all. A 64 KiB body could otherwise nest 32,000 levels, and hold
+//!   megabytes while it is answered;
 //! - a number is a double: `1e400` is Infinity, held as the largest finite
 //!   double of its sign, which compares as Infinity does with any time or
 //!   count; a whole number is kept as an integer, as JavaScript prints it;
 //! - an escaped lone surrogate, which a Rust string can't hold, is U+FFFD,
-//!   as it was once the service stored or printed it on Bun;
+//!   as it already is wherever the service has stored or printed one;
 //! - a key given twice keeps its first place and its last value, and keys
 //!   that are array indices come first, in numeric order, as in a
 //!   JavaScript object.

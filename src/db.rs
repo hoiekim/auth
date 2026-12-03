@@ -19,8 +19,8 @@ use crate::tls::BoxError;
 
 pub type Param<'a> = &'a (dyn ToSql + Sync);
 
-/// A pool on DATABASE_URL, read as Bun's SQL client reads it
-/// (src/pgurl.rs). It opens no connection until one is asked for.
+/// A pool on DATABASE_URL, read as src/pgurl.rs reads it. It opens no
+/// connection until one is asked for.
 pub fn connect(url: &str) -> std::result::Result<Pool, Error> {
     let s = pgurl::parse(url, &|name| std::env::var(name).ok()).map_err(|_| Error::Other("ConfigError"))?;
     let mut config = tokio_postgres::Config::new();
@@ -41,7 +41,7 @@ pub fn connect(url: &str) -> std::result::Result<Pool, Error> {
         }
     }
     // The startup parameters: two by their own names, `database` overriding
-    // the path's as it does after Bun's own, and the rest in `options`.
+    // the path's, and the rest in `options`.
     let (mut options, mut rest) = (String::new(), Vec::new());
     for (name, value) in &s.startup {
         match name.as_str() {
@@ -59,11 +59,10 @@ pub fn connect(url: &str) -> std::result::Result<Pool, Error> {
     if !options.is_empty() {
         config.options(&options);
     }
-    // Bun gives up on a connection after 30 seconds unless told otherwise;
-    // 0 waits for ever. Its timeout covers the whole connection, so a server
-    // that takes the socket and never answers is given up on too: here the
-    // pool's create timeout covers what tokio-postgres's (the socket alone)
-    // doesn't.
+    // A connection is given up on after 30 seconds unless told otherwise; 0
+    // waits for ever. The timeout covers the whole connection, so a server
+    // that takes the socket and never answers is given up on too: the pool's
+    // create timeout covers what tokio-postgres's (the socket alone) doesn't.
     let connect_timeout = match s.connect_timeout {
         None => Some(Duration::from_secs(30)),
         Some(timeout) if !timeout.is_zero() => Some(timeout),

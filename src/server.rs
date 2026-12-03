@@ -196,7 +196,7 @@ fn refuse(status: u16) -> HyperResponse {
     to_hyper(Response { status, headers: vec![("Connection".to_string(), "close".to_string())], body: Vec::new() })
 }
 
-// The HTTP layer as Bun's (docs/DESIGN.md §16): a request head of at most
+// The HTTP layer's limits (docs/DESIGN.md §9.4): a request head of at most
 // 16 KiB and 198 headers (431 past either); 10 seconds to send the head, or
 // to send the body once the head is in, or between requests on a kept
 // connection, after which the connection is closed unanswered.
@@ -204,8 +204,9 @@ const MAX_HEAD_BYTES: usize = 16_384;
 const MAX_HEADERS: usize = 198;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
-// The methods Bun's parser knows. Another, of letters and dashes alone, closes
-// the connection unanswered; one with any other character is a bad request.
+// The methods the server knows, a list kept as is (docs/DESIGN.md §7.7).
+// Another, of letters and dashes alone, closes the connection unanswered; one
+// with any other character is a bad request.
 const KNOWN_METHODS: [&str; 35] = [
     "GET",
     "HEAD",
@@ -258,8 +259,8 @@ impl std::fmt::Display for Unanswered {
 impl std::error::Error for Unanswered {}
 
 async fn serve_request(app: App, router: Arc<Router>, peer: SocketAddr, req: hyper::Request<Incoming>) -> std::result::Result<HyperResponse, Unanswered> {
-    // HTTP/1.0 gets one answer, as from Bun, whatever it asks. Said in
-    // HTTP/1.0, so hyper adds no keep-alive to the close.
+    // HTTP/1.0 gets one answer, whatever it asks. Said in HTTP/1.0, so hyper
+    // adds no keep-alive to the close.
     let one_off = req.version() == hyper::Version::HTTP_10;
     let mut res = answer(app, router, peer, req).await?;
     if one_off {
@@ -287,15 +288,15 @@ async fn answer(app: App, router: Arc<Router>, peer: SocketAddr, req: hyper::Req
     let (parts, body) = req.into_parts();
     let mut headers: Vec<(String, String)> = Vec::with_capacity(parts.headers.len());
     for (name, value) in &parts.headers {
-        // One character per byte, as the Fetch standard (and so Bun) reads a
-        // header: bytes that are UTF-8 aren't decoded as it.
+        // One character per byte, as the Fetch standard reads a header: bytes
+        // that are UTF-8 aren't decoded as it.
         headers.push((name.as_str().to_string(), value.as_bytes().iter().map(|&b| char::from(b)).collect()));
     }
     let header = |name: &str| headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str());
     // The URL is the Host and the target: a Host that isn't one host and
     // port alone (empty, or with a path, a query, a user, a backslash, a
-    // space or a character outside ASCII, which Bun refuses to make a URL
-    // of) is refused bare, as one that is missing.
+    // space or a character outside ASCII) is refused bare, as one that is
+    // missing.
     let Some(host) = header("host").or(parts.uri.authority().map(|a| a.as_str())) else { return Ok(refuse(400)) };
     let bare_host = !host.is_empty() && host.bytes().all(|b| b.is_ascii_graphic() && !matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\'));
     if !bare_host || Url::parse(&format!("http://{host}/")).is_err() {
@@ -327,7 +328,7 @@ async fn answer(app: App, router: Arc<Router>, peer: SocketAddr, req: hyper::Req
         }
         match tokio::time::timeout_at(body_deadline, Limited::new(body, MAX_BODY_BYTES).collect()).await {
             Err(_) => return Err(Unanswered),
-            // Trailers after a chunked body are refused, as Bun refuses them.
+            // Trailers after a chunked body are refused (docs/DESIGN.md §7.7).
             Ok(Ok(collected)) if collected.trailers().is_some() => return Ok(refuse(400)),
             Ok(Ok(collected)) => bytes = collected.to_bytes().to_vec(),
             Ok(Err(e)) if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() => return Ok(refuse(413)),
