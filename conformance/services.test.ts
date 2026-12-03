@@ -6,6 +6,7 @@ import {
   backChannel,
   basic,
   type Browser,
+  checked,
   CLI,
   decodeJwt,
   defaultServices,
@@ -71,7 +72,7 @@ describe.skipIf(!enabled)("registered services", () => {
   }
   // 200 for a client that authenticates, 401 for one that doesn't.
   const authStatus = async (clientId: string, secret: string, base?: string) => {
-    const res = await fetch(`${base ?? stack.url}/oauth/introspect`, {
+    const res = await checked(`${base ?? stack.url}/oauth/introspect`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: basic(clientId, secret) },
       body: "token=nothing",
@@ -97,7 +98,7 @@ describe.skipIf(!enabled)("registered services", () => {
     return { code, verifier };
   }
   const exchange = (clientId: string, secret: string, code: string, verifier: string, redirectUri: string, base?: string) =>
-    fetch(`${base ?? stack.url}/oauth/token`, {
+    checked(`${base ?? stack.url}/oauth/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded", Authorization: basic(clientId, secret) },
       body: new URLSearchParams({ grant_type: "authorization_code", code, redirect_uri: redirectUri, code_verifier: verifier }).toString(),
@@ -152,12 +153,12 @@ describe.skipIf(!enabled)("registered services", () => {
         await expectError(await plain.api(method, path, body), 403, "forbidden", "This needs the auth admin role.");
         const headers: Record<string, string> = { Authorization: stack.basic("wiki") };
         if (body !== undefined) headers["Content-Type"] = "application/json";
-        const asClient = await fetch(`${stack.url}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+        const asClient = await checked(`${stack.url}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
         await expectError(asClient, 403, "forbidden", "This endpoint is not open to a service's client.");
-        const wrong = await fetch(`${stack.url}${path}`, { method, headers: { ...headers, Authorization: basic("wiki", "abc123") }, body: body === undefined ? undefined : JSON.stringify(body) });
+        const wrong = await checked(`${stack.url}${path}`, { method, headers: { ...headers, Authorization: basic("wiki", "abc123") }, body: body === undefined ? undefined : JSON.stringify(body) });
         expect(wrong.headers.get("WWW-Authenticate")).toBe('Basic realm="auth"');
         await expectError(wrong, 401, "invalid_client", "Client authentication failed.");
-        const nobody = await fetch(`${stack.url}${path}`, { method, headers: body === undefined ? {} : { "Content-Type": "application/json", Origin: stack.issuer }, body: body === undefined ? undefined : JSON.stringify(body) });
+        const nobody = await checked(`${stack.url}${path}`, { method, headers: body === undefined ? {} : { "Content-Type": "application/json", Origin: stack.issuer }, body: body === undefined ? undefined : JSON.stringify(body) });
         await expectError(nobody, 401, "unauthorized", "Sign in first.");
       }
       expect(await stack.db`SELECT 1 FROM client_secrets WHERE client_id = ${name}`).toHaveLength(0);
@@ -345,7 +346,7 @@ describe.skipIf(!enabled)("registered services", () => {
       const copy = await stack.spawn();
       await copy.ready();
       // The copy has loaded the services before this one exists.
-      expect((await fetch(`${copy.url}/login`)).status).toBe(200);
+      expect((await checked(`${copy.url}/login`)).status).toBe(200);
       const name = sname();
       await bodyOf(await register(def(name)), 201);
       const secret = await newSecret(name);

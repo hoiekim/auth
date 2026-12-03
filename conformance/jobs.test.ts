@@ -3,6 +3,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, ve
 import {
   b64u,
   Browser,
+  checked,
   decodeJwt,
   defaultServices,
   enabled,
@@ -513,7 +514,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
   const fresh = async () => {
     const copy = await stack.spawn();
     await copy.ready();
-    const published = ((await (await fetch(`${copy.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, string>[] }).keys;
+    const published = ((await (await checked(`${copy.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, string>[] }).keys;
     role = role === "member" ? "admin" : "member";
     const browser = browserOn(stack, copy, admin.browser);
     const res = await browser.api("PUT", `/v1/users/${target.id}/access/wiki`, { role });
