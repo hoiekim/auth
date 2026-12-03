@@ -291,7 +291,14 @@ export class ServerProcess {
         // Not listening yet.
       }
       if (res) {
-        checkResponse(res);
+        try {
+          checkResponse(res);
+        } catch (e) {
+          // Stopped, not left behind once the test fails: it may be
+          // migrating, holding the lock every other copy waits for.
+          await this.stop();
+          throw e;
+        }
         await res.body?.cancel();
         if (res.status === 200) return;
       }
