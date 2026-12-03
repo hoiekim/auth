@@ -3,6 +3,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, ve
 import {
   b64u,
   Browser,
+  checked,
   decodeJwt,
   defaultServices,
   enabled,
@@ -36,7 +37,8 @@ function browserOn(stack: Stack, copy: ServerProcess, from?: Browser): Browser {
 }
 
 // A token in the shape of a SET, signed by nothing: for outbox rows a test
-// writes itself.
+// writes itself. Such a test adds it to `stack.http.arranged` too, so its
+// delivery is not held to the events contract the server's own tokens are.
 function unsignedSet(claims: Record<string, unknown>): string {
   return `${b64u(JSON.stringify({ alg: "EdDSA", typ: "secevent+jwt", kid: "none" }))}.${b64u(JSON.stringify(claims))}.${b64u(randomBytes(64))}`;
 }
@@ -255,6 +257,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
       const iat = Math.floor(Date.now() / 1000) - 24 * 3600 - 60;
       const token = unsignedSet({ iss: stack.issuer, aud: "wiki", iat, jti: newId("usr").replace("usr", "evt"), events: { "user.disabled": { sub: newId("usr") } } });
       failing.add(token);
+      stack.http.arranged.add(token);
       const alerts = stack.alerts.filter((a) => a === "auth: gave up delivering an event to wiki after 1 attempts").length;
       const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${token}) RETURNING id::text AS id`;
       const done = await waitFor(async () => {
@@ -272,6 +275,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
       const iat = Math.floor(Date.now() / 1000) - 23 * 3600;
       const token = unsignedSet({ iss: stack.issuer, aud: "wiki", iat, jti: "evt_x", events: { "user.disabled": { sub: newId("usr") } } });
       failing.add(token);
+      stack.http.arranged.add(token);
       const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${token}) RETURNING id::text AS id`;
       const r = await attempted(row.id, 1);
       expect(r.failed_at).toBeNull();
@@ -285,6 +289,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
     ])("a token that is %s counts as old: given up after one failed attempt", async (_, make) => {
       const value = make();
       failing.add(value);
+      stack.http.arranged.add(value);
       const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${value}) RETURNING id::text AS id`;
       const done = await waitFor(async () => {
         const r = await outboxRow(row.id);
@@ -513,7 +518,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
   const fresh = async () => {
     const copy = await stack.spawn();
     await copy.ready();
-    const published = ((await (await fetch(`${copy.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, string>[] }).keys;
+    const published = ((await (await checked(`${copy.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, string>[] }).keys;
     role = role === "member" ? "admin" : "member";
     const browser = browserOn(stack, copy, admin.browser);
     const res = await browser.api("PUT", `/v1/users/${target.id}/access/wiki`, { role });

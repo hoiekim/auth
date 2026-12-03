@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { basic, type Browser, enabled, ID, linkIn, nest, newId, pkce, authorizeParams, REDIRECTS, backChannel, sha256, Stack, type TestUser } from "./harness";
+import { basic, type Browser, checked, enabled, ID, linkIn, nest, newId, pkce, authorizeParams, REDIRECTS, backChannel, sha256, Stack, type TestUser } from "./harness";
 
 // The administration half of the management API (docs/DESIGN.md §6, §7.5,
 // §7.7): users, their access, sessions and resets, a bot's credentials,
@@ -38,7 +38,7 @@ describe.skipIf(!enabled)("administration API", () => {
   function asClient(clientId: string, method: string, path: string, body?: unknown, secret?: string): Promise<Response> {
     const headers: Record<string, string> = { Authorization: basic(clientId, secret ?? stack.secrets[clientId]!) };
     if (body !== undefined) headers["Content-Type"] = "application/json";
-    return fetch(`${stack.url}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "manual" });
+    return checked(`${stack.url}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: "manual" });
   }
 
   const alert = async (text: string) => {
@@ -114,7 +114,7 @@ describe.skipIf(!enabled)("administration API", () => {
     const send = (b: Browser, e: Endpoint) => b.api(e.method, e.path(), e.body);
 
     test.each(endpoints().map((e) => [label(e), e] as const))("nobody: %s answers 401", async (_, e) => {
-      const res = await fetch(`${stack.url}${e.path()}`, {
+      const res = await checked(`${stack.url}${e.path()}`, {
         method: e.method,
         headers: e.body === undefined ? {} : { "Content-Type": "application/json", Origin: stack.issuer },
         body: e.body === undefined ? undefined : JSON.stringify(e.body),
@@ -161,7 +161,7 @@ describe.skipIf(!enabled)("administration API", () => {
       ["an unknown client", basic("nobody", "anything")],
       ["an empty secret", basic("wiki", "")],
     ])("an Authorization header with %s is invalid_client, even on a ★ endpoint", async (_, header) => {
-      const res = await fetch(`${stack.url}/v1/users`, { headers: { Authorization: header } });
+      const res = await checked(`${stack.url}/v1/users`, { headers: { Authorization: header } });
       expect(res.headers.get("WWW-Authenticate")).toBe('Basic realm="auth"');
       await expectError(res, 401, "invalid_client", "Client authentication failed.");
     });
@@ -412,7 +412,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(mail.text).toContain(`An account with the username "${username}" was created for you.`);
       const link = linkIn(mail);
       expect(`${link.origin}${link.pathname}`).toBe(`${stack.issuer}/activate`);
-      expect((await fetch(link)).status).toBe(200);
+      expect((await checked(link)).status).toBe(200);
       const tokens = await stack.db`SELECT purpose, email FROM one_time_tokens WHERE user_id = ${user.id}`;
       expect(tokens).toEqual([{ purpose: "activate", email: `${username}@Example.com` }]);
 
@@ -636,7 +636,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const body = await bodyOf(await root.api("PATCH", `/v1/users/${user.id}`, { email: fresh }), 200);
       expect(body).toMatchObject({ email: fresh, email_verified: false });
       expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE user_id = ${user.id}`).toHaveLength(0);
-      expect((await fetch(linkIn(resetMail))).status).toBe(404);
+      expect((await checked(linkIn(resetMail))).status).toBe(404);
 
       const notice = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: your email address is changing");
       expect(notice.text).toBe(
@@ -658,8 +658,8 @@ describe.skipIf(!enabled)("administration API", () => {
       const fresh = `${username}-new@example.com`;
       await bodyOf(await root.api("PATCH", `/v1/users/${created.id}`, { email: fresh }), 200);
       const second = await stack.smtp.waitFor(fresh, (m) => m.subject === "Activate your account");
-      expect((await fetch(linkIn(first))).status).toBe(404);
-      expect((await fetch(linkIn(second))).status).toBe(200);
+      expect((await checked(linkIn(first))).status).toBe(404);
+      expect((await checked(linkIn(second))).status).toBe(200);
       expect(await stack.db`SELECT purpose, email FROM one_time_tokens WHERE user_id = ${created.id}`).toEqual([{ purpose: "activate", email: fresh }]);
       await stack.smtp.waitFor(`${username}@example.com`, (m) => m.subject === "Security notice: your email address is changing");
     });
@@ -1417,6 +1417,38 @@ describe.skipIf(!enabled)("administration API", () => {
       const all = await bodyOf(await root.api("GET", "/v1/audit?limit=100"), 200);
       const ids = all.items.map((r: any) => Number(r.id));
       expect([...ids].sort((a, b) => b - a)).toEqual(ids);
+    });
+
+    test("each row's detail whole: a bot made, given roles and a key, and deleted", async () => {
+      const username = uname("ad");
+      const bot = await bodyOf(await root.api("POST", "/v1/users", { username, kind: "bot" }), 201);
+      await bodyOf(await root.api("PUT", `/v1/users/${bot.id}/access/tasks`, { role: "user" }), 200);
+      const key = await bodyOf(await root.api("POST", `/v1/users/${bot.id}/api-keys`, { name: "relay", service: "tasks", scopes: ["tasks:read"] }), 201);
+      await bodyOf(await root.api("PUT", `/v1/users/${bot.id}/access/notes`, { role: "reader" }), 200);
+      await bodyOf(await root.api("PUT", `/v1/users/${bot.id}/access/notes`, { role: "writer" }), 200);
+      expect((await root.api("DELETE", `/v1/users/${bot.id}/access/notes`)).status).toBe(204);
+      expect((await root.api("DELETE", `/v1/users/${bot.id}`)).status).toBe(204);
+      const row = (action: string, detail: Record<string, unknown>) => ({
+        id: expect.stringMatching(/^\d+$/),
+        at: expect.stringMatching(ISO),
+        actor: admin.user.id,
+        action,
+        user_id: bot.id,
+        ip: root.ip,
+        detail,
+      });
+      expect(await bodyOf(await root.api("GET", `/v1/audit?user=${bot.id}`), 200)).toEqual({
+        items: [
+          row("user.delete", { username }),
+          row("access.delete", { service: "notes", previous: "writer" }),
+          row("access.put", { service: "notes", role: "writer", previous: "reader" }),
+          row("access.put", { service: "notes", role: "reader", previous: null }),
+          row("api_key.create", { id: key.id, service: "tasks", scopes: ["tasks:read"] }),
+          row("access.put", { service: "tasks", role: "user", previous: null }),
+          row("user.create", { username, kind: "bot" }),
+        ],
+        next: null,
+      });
     });
 
     test("pages by the last id seen", async () => {
