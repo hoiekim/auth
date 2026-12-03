@@ -463,6 +463,26 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     }
   });
 
+  test("a copy that finds the migration lock held says which backend holds it, and starts once it is free", async () => {
+    const stack = await Stack.start();
+    const held = await stack.db.reserve();
+    try {
+      await held`SELECT pg_advisory_lock(hashtext('auth.migrate'))`;
+      const [{ pid }] = await held`SELECT pg_backend_pid() AS pid`;
+      const second = await stack.spawn();
+      await waitFor(() => second.logs.includes(`migrate: waiting for the migration lock, held by Postgres backend ${pid}`), "the copy to say it waits", 20_000);
+      const health = await checked(`${second.url}/healthz`);
+      expect(health.status).toBe(503);
+      expect(await health.json()).toEqual({ error: "temporarily_unavailable", error_description: "The database is unreachable." });
+      await held`SELECT pg_advisory_unlock(hashtext('auth.migrate'))`;
+      await second.ready();
+      expect(second.logs.filter((l) => l.startsWith("start: "))).toEqual([]);
+    } finally {
+      held.release();
+      await stack.stop();
+    }
+  });
+
   // A database that takes the connection and never says a word.
   async function tarpit(): Promise<{ port: number; close: () => void }> {
     const sockets = new Set<import("node:net").Socket>();
