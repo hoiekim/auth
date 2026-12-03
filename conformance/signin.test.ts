@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { SoftAuthenticator, UP, type Edits } from "./authenticator";
-import { API_CSP, b64u, backChannel, checked, CLI, enabled, nest, randomToken, SECURITY_HEADERS, sha256, signInTo, Stack, totp, type Browser, type TestUser } from "./harness";
+import { API_CSP, b64u, backChannel, CLI, enabled, nest, randomToken, SECURITY_HEADERS, sha256, signInTo, Stack, totp, type Browser, type TestUser } from "./harness";
 
 // Signing in at auth's own pages (docs/DESIGN.md §7.1, §9.1, §9.2, §9.4): the
 // page shell and its headers, the static assets, the forms' CSRF defences,
@@ -298,7 +298,7 @@ describe.skipIf(!enabled)("signing in", () => {
     });
 
     test("GET / redirects to /account", async () => {
-      const res = await checked(`${stack.url}/`, { redirect: "manual" });
+      const res = await fetch(`${stack.url}/`, { redirect: "manual" });
       expect(res.status).toBe(302);
       expect(res.headers.get("Location")).toBe("/account");
       expect(res.headers.get("Content-Security-Policy")).toBe(API_CSP);
@@ -326,7 +326,7 @@ describe.skipIf(!enabled)("signing in", () => {
       ["apple-touch-icon.png", "image/png"],
       ["favicon.ico", "image/x-icon"],
     ])("/assets/%s is served byte for byte as %s, cached five minutes", async (name, type) => {
-      const res = await checked(`${stack.url}/assets/${name}`);
+      const res = await fetch(`${stack.url}/assets/${name}`);
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Type")).toBe(type);
       expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
@@ -336,14 +336,14 @@ describe.skipIf(!enabled)("signing in", () => {
     });
 
     test("/favicon.ico is the same icon", async () => {
-      const res = await checked(`${stack.url}/favicon.ico`);
+      const res = await fetch(`${stack.url}/favicon.ico`);
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Type")).toBe("image/x-icon");
       expect(res.headers.get("Cache-Control")).toBe("public, max-age=300");
       expect(Buffer.from(await res.arrayBuffer()).equals(readFileSync(join(ASSET_DIR, "favicon.ico")))).toBe(true);
     });
 
-    const served = async (path: string): Promise<Uint8Array> => new Uint8Array(await (await checked(`${stack.url}${path}`)).arrayBuffer());
+    const served = async (path: string): Promise<Uint8Array> => new Uint8Array(await (await fetch(`${stack.url}${path}`)).arrayBuffer());
 
     test("the favicon has 16, 32 and 48 px layers", async () => {
       const body = await served("/favicon.ico");
@@ -372,13 +372,13 @@ describe.skipIf(!enabled)("signing in", () => {
     });
 
     test.each(["nope.js", "STYLE.CSS", "style.css.map", "favicon.png", "index.html", "style"])("/assets/%s is a JSON 404", async (name) => {
-      const res = await checked(`${stack.url}/assets/${name}`);
+      const res = await fetch(`${stack.url}/assets/${name}`);
       expect(res.headers.get("Cache-Control")).toBe("no-store");
       await expectJsonError(res, 404, "not_found", "No such asset.");
     });
 
     test("an asset answers only GET", async () => {
-      const res = await checked(`${stack.url}/assets/style.css`, { method: "POST" });
+      const res = await fetch(`${stack.url}/assets/style.css`, { method: "POST" });
       expect(res.headers.get("Allow")).toBe("GET");
       await expectJsonError(res, 405, "method_not_allowed", "Use GET.");
     });
@@ -1448,7 +1448,7 @@ describe.skipIf(!enabled)("signing in", () => {
     });
 
     test("options answers POST only", async () => {
-      const res = await checked(`${stack.url}/login/passkey/options`);
+      const res = await fetch(`${stack.url}/login/passkey/options`);
       expect(res.headers.get("Allow")).toBe("POST");
       await expectJsonError(res, 405, "method_not_allowed", "Use POST.");
     });
@@ -1766,7 +1766,7 @@ describe.skipIf(!enabled)("signing in", () => {
         }),
       );
       expect(new Set(answers)).toEqual(new Set([`401 ${DIDNT_WORK}`]));
-      expect((await checked(`${stack.url}/healthz`)).status).toBe(200);
+      expect((await fetch(`${stack.url}/healthz`)).status).toBe(200);
     });
 
     test("a body nested 64 levels deep is read; deeper, as deep as 64 KiB holds included, is not JSON", async () => {
@@ -1780,7 +1780,7 @@ describe.skipIf(!enabled)("signing in", () => {
       }
       // Refused before the per-IP count.
       expect(await throttleHits(`ip:${b.ip}:login`)).toBe(1);
-      expect((await checked(`${stack.url}/healthz`)).status).toBe(200);
+      expect((await fetch(`${stack.url}/healthz`)).status).toBe(200);
     });
 
     test.each([

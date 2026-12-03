@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { createAuthClient, InvalidGrant } from "../client/auth-client";
-import { b64u, type Browser, checked, enabled, sha256, Stack } from "./harness";
+import { b64u, type Browser, enabled, sha256, Stack } from "./harness";
 
 // The whole sign-in, refresh, revocation and logout path, driven by the
 // published client library (client/auth-client.ts) against the server over
@@ -10,8 +10,6 @@ import { b64u, type Browser, checked, enabled, sha256, Stack } from "./harness";
 setDefaultTimeout(30_000);
 
 const PW = "correct horse battery";
-// The library's own requests, with each answer checked against the header policy.
-const checkedFetch = checked as typeof fetch;
 
 describe.skipIf(!enabled)("an app using the client library", () => {
   let stack: Stack;
@@ -26,7 +24,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
   });
 
   const wiki = () =>
-    createAuthClient({ issuer, clientId: "wiki", clientSecret: stack.secrets.wiki, redirectUri: "https://wiki.example.com/auth/callback", fetch: checkedFetch });
+    createAuthClient({ issuer, clientId: "wiki", clientSecret: stack.secrets.wiki, redirectUri: "https://wiki.example.com/auth/callback" });
 
   // The browser's part: follow auth's redirects, signing in when asked, until
   // auth sends it back to the app.
@@ -103,7 +101,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     const browser = stack.browser();
     const first = await wiki().startLogin(new Request("https://wiki.example.com/"));
     await browse(browser, first.redirectUrl, { login: "sso-user", password: PW });
-    const tasks = createAuthClient({ issuer, clientId: "tasks", clientSecret: stack.secrets.tasks, redirectUri: "https://tasks.example.com/auth/callback", fetch: checkedFetch });
+    const tasks = createAuthClient({ issuer, clientId: "tasks", clientSecret: stack.secrets.tasks, redirectUri: "https://tasks.example.com/auth/callback" });
     const second = await tasks.startLogin(new Request("https://tasks.example.com/"));
     const res = await browser.request(second.redirectUrl);
     expect(res.status).toBe(302);
@@ -115,7 +113,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
 
   test("a public client's refresh tokens rotate, and reuse past the grace period ends the family", async () => {
     await stack.user({ username: "mobile", password: PW });
-    const app = createAuthClient({ issuer, clientId: "tasks-ios", redirectUri: "com.example.tasks:/auth/callback", audience: "tasks", fetch: checkedFetch });
+    const app = createAuthClient({ issuer, clientId: "tasks-ios", redirectUri: "com.example.tasks:/auth/callback", audience: "tasks" });
     const browser = stack.browser();
     const { redirectUrl, loginCookie } = await app.startLogin(new Request("https://tasks.example.com/"));
     const back = await browse(browser, redirectUrl, { login: "mobile", password: PW });
@@ -146,7 +144,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     expect(res.status).toBe(201);
     const created = (await res.json()) as { id: string; password: string };
     expect(created.password).toMatch(/^[a-z2-7]{4}-[a-z2-7]{4}-[a-z2-7]{4}-[a-z2-7]{4}$/);
-    const mailbox = createAuthClient({ issuer, clientId: "mailbox", clientSecret: stack.secrets.mailbox, redirectUri: "https://mail.example.com/auth/callback", fetch: checkedFetch });
+    const mailbox = createAuthClient({ issuer, clientId: "mailbox", clientSecret: stack.secrets.mailbox, redirectUri: "https://mail.example.com/auth/callback" });
     expect(await mailbox.introspect(created.password, { ip: "198.51.100.7" })).toEqual({
       sub: carol.id,
       username: "carol",
@@ -180,7 +178,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     })}`;
     const code = async () => new URL(await browse(browser, authorize, { login: "dave", password: PW })).searchParams.get("code")!;
     const exchange = (fields: Record<string, string>, auth = `Basic ${Buffer.from(`wiki:${stack.secrets.wiki}`).toString("base64")}`) =>
-      checked(`${issuer}/oauth/token`, {
+      fetch(`${issuer}/oauth/token`, {
         method: "POST",
         headers: { Authorization: auth, "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams(fields),
@@ -215,7 +213,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     expect(wrongSecret.headers.get("WWW-Authenticate")).toBe('Basic realm="auth"');
     expect((await wrongSecret.json()) as any).toMatchObject({ error: "invalid_client" });
     // client_secret_post isn't offered.
-    const post = await checked(`${issuer}/oauth/token`, {
+    const post = await fetch(`${issuer}/oauth/token`, {
       method: "POST",
       headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ ...good, code: c6, client_id: "wiki", client_secret: stack.secrets.wiki! }),

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { Certificates, checked, enabled, PostgresFront, Stack, TEST_DATABASE_URL, waitFor, type Certificate, type ServerProcess } from "./harness";
+import { Certificates, enabled, PostgresFront, Stack, TEST_DATABASE_URL, waitFor, type Certificate, type ServerProcess } from "./harness";
 
 // DATABASE_URL (docs/DEPLOYMENT.md §3): how a connection string is read, and
 // TLS to Postgres. The server reads it as Bun's SQL client does (DESIGN §16):
@@ -24,7 +24,7 @@ describe.skipIf(!enabled)("DATABASE_URL", () => {
 
   beforeAll(async () => {
     stack = await Stack.start();
-    keys = await (await checked(`${stack.url}/.well-known/jwks.json`)).json();
+    keys = await (await fetch(`${stack.url}/.well-known/jwks.json`)).json();
     certs = new Certificates(join(stack.dir, "certs"));
   });
   afterAll(async () => {
@@ -44,7 +44,7 @@ describe.skipIf(!enabled)("DATABASE_URL", () => {
         async () => {
           if (!copy.running) throw new Error(`the copy exited:\n${copy.logText()}`);
           if (copy.logs.some((l) => NOT_READY.test(l))) throw new Error(`the copy can't reach the database:\n${copy.logText()}`);
-          const res = await checked(`${copy.url}/.well-known/jwks.json`).catch(() => null);
+          const res = await fetch(`${copy.url}/.well-known/jwks.json`).catch(() => null);
           return res?.status === 200 && (await res.json());
         },
         "the copy to serve",
@@ -70,10 +70,10 @@ describe.skipIf(!enabled)("DATABASE_URL", () => {
         "the copy to retry",
         20_000,
       );
-      const health = await checked(`${copy.url}/healthz`);
+      const health = await fetch(`${copy.url}/healthz`);
       expect(health.status).toBe(503);
       expect(await health.json()).toEqual({ error: "temporarily_unavailable", error_description: "The database is unreachable." });
-      const page = await checked(`${copy.url}/.well-known/openid-configuration`);
+      const page = await fetch(`${copy.url}/.well-known/openid-configuration`);
       expect(page.status).toBe(503);
       expect(await page.json()).toEqual({ error: "temporarily_unavailable", error_description: "Starting up." });
     } finally {

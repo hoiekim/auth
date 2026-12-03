@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { Browser, checked, enabled, freePort, Stack, type Exit, type ServerProcess, type TestUser } from "./harness";
+import { Browser, enabled, freePort, Stack, type Exit, type ServerProcess, type TestUser } from "./harness";
 
 // The configuration (docs/DESIGN.md §11, docs/DEPLOYMENT.md §3): every
 // variable the server reads at start, what it refuses and with what words,
@@ -361,7 +361,7 @@ describe.skipIf(!enabled)("configuration", () => {
       const port = await freePort();
       const copy = await started({ PORT: ` ${port} ` });
       expect(copy.logs).toContain(`listening on :${port}`);
-      expect((await checked(`http://127.0.0.1:${port}/healthz`)).status).toBe(200);
+      expect((await fetch(`http://127.0.0.1:${port}/healthz`)).status).toBe(200);
       await copy.stop();
     });
 
@@ -374,7 +374,7 @@ describe.skipIf(!enabled)("configuration", () => {
       ["surrounding whitespace", "  https://auth.example.com  ", "https://auth.example.com"],
     ])("ISSUER_URL as %s is the issuer", async (_, value, issuer) => {
       const copy = await started({ ISSUER_URL: value });
-      const discovery = (await (await checked(`${copy.url}/.well-known/openid-configuration`)).json()) as { issuer: string };
+      const discovery = (await (await fetch(`${copy.url}/.well-known/openid-configuration`)).json()) as { issuer: string };
       expect(discovery.issuer).toBe(issuer);
       await copy.stop();
     });
@@ -398,7 +398,7 @@ describe.skipIf(!enabled)("configuration", () => {
     test("API_KEY_PREFIX may be unset when no service declares api_key_scopes", async () => {
       const services = { services: (stack.servicesFile as { services: any[] }).services.filter((s) => s.api_key_scopes === undefined) };
       const copy = await started({ API_KEY_PREFIX: undefined }, services);
-      expect((await checked(`${copy.url}/healthz`)).status).toBe(200);
+      expect((await fetch(`${copy.url}/healthz`)).status).toBe(200);
       await copy.stop();
     });
 

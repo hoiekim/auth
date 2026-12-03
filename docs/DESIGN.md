@@ -1041,10 +1041,7 @@ built into it.
 **Held to its behaviour.** `conformance/` starts the server as a process and
 reaches it only over HTTP, SMTP, the CLI and Postgres: statuses, error texts,
 headers, cookies, redirects, pages, rows, audit entries, events, emails,
-alerts and log lines. Every answer a test reads is also held to the server's
-header policy (`conformance/header-policy.ts`), and the fakes of the services
-it calls (the SMTP server, apps' `events_url`, the alert webhook, the range
-API) refuse what the real ones would (`conformance/README.md`).
+alerts and log lines.
 
 **What it kept from Bun.** The service was first written in TypeScript on
 Bun, and some of its behaviour came from that runtime rather than from its

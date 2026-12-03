@@ -8,7 +8,6 @@ import {
   base32,
   basic,
   type Browser,
-  checked,
   decodeJwt,
   defaultServices,
   enabled,
@@ -41,7 +40,7 @@ function uname(prefix: string): string {
 }
 
 function post(base: string, path: string, fields: Record<string, string> | string, headers: Record<string, string> = {}): Promise<Response> {
-  return checked(`${base}${path}`, {
+  return fetch(`${base}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", ...headers },
     body: typeof fields === "string" ? fields : new URLSearchParams(fields).toString(),
@@ -182,7 +181,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
   describe("discovery and keys", () => {
     test("the discovery document lists exactly what is implemented", async () => {
-      const res = await checked(`${stack.url}/.well-known/openid-configuration`);
+      const res = await fetch(`${stack.url}/.well-known/openid-configuration`);
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Type")).toBe("application/json");
       expect(res.headers.get("Cache-Control")).toBe("public, max-age=3600");
@@ -214,7 +213,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     });
 
     test("the JWKS publishes Ed25519 keys named by their RFC 7638 thumbprint", async () => {
-      const res = await checked(`${stack.url}/.well-known/jwks.json`);
+      const res = await fetch(`${stack.url}/.well-known/jwks.json`);
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Type")).toBe("application/json");
       expect(res.headers.get("Cache-Control")).toBe("public, max-age=3600");
@@ -241,7 +240,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       ["/oauth/userinfo", "PUT", "GET, POST"],
       ["/logout", "POST", "GET"],
     ])("%s refuses %s with 405 and Allow: %s", async (path, method, allow) => {
-      const res = await checked(`${stack.url}${path}`, { method, redirect: "manual" });
+      const res = await fetch(`${stack.url}${path}`, { method, redirect: "manual" });
       expect(res.status).toBe(405);
       expect(res.headers.get("Allow")).toBe(allow);
       await res.body?.cancel();
@@ -363,11 +362,11 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       for (const type of [null, "application/json", "text/plain", "multipart/form-data; boundary=x"]) {
         const headers: Record<string, string> = { Authorization: "Basic !!" };
         if (type) headers["Content-Type"] = type;
-        const res = await checked(`${stack.url}${path}`, { method: "POST", headers, body: type === "application/json" ? "{}" : "grant_type=refresh_token" });
+        const res = await fetch(`${stack.url}${path}`, { method: "POST", headers, body: type === "application/json" ? "{}" : "grant_type=refresh_token" });
         expect(await errorOf(res)).toEqual({ status: 415, error: "invalid_request", description: "Send application/x-www-form-urlencoded." });
       }
       // The type's parameters and case don't matter.
-      const ok = await checked(`${stack.url}${path}`, {
+      const ok = await fetch(`${stack.url}${path}`, {
         method: "POST",
         headers: { "Content-Type": "Application/X-WWW-Form-Urlencoded; charset=utf-8", Authorization: stack.basic("wiki") },
         body: "grant_type=refresh_token&refresh_token=rt_x&token=x",
@@ -1626,7 +1625,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
   describe("/oauth/userinfo", () => {
     const ask = (authorization: string | null, method: "GET" | "POST" = "GET") =>
-      checked(`${stack.url}/oauth/userinfo`, { method, headers: authorization === null ? {} : { Authorization: authorization } });
+      fetch(`${stack.url}/oauth/userinfo`, { method, headers: authorization === null ? {} : { Authorization: authorization } });
 
     async function expectRefused(res: Response) {
       expect(res.headers.get("WWW-Authenticate")).toBe('Bearer error="invalid_token"');

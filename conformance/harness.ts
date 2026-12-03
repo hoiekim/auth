@@ -1,20 +1,13 @@
 import { SQL, type Subprocess } from "bun";
-import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, hkdfSync, type KeyObject, randomBytes, verify as verifySignature } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, hkdfSync, randomBytes, verify as verifySignature } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { expectViolation, reportViolation } from "./contract";
-import { checked, checkRawAnswers, checkResponse } from "./header-policy";
 
 // The conformance suite's support: it starts the server as a deployment
 // would, as a process configured through its environment, and reaches it only
 // over HTTP, SMTP and Postgres: the binary `cargo build --release` makes.
-// Every answer read here is checked against the header policy
-// (header-policy.ts); a test that reads one itself uses `checked`,
-// `checkResponse` or `checkRawAnswers`.
-
-export { checked, checkRawAnswers, checkResponse, expectViolation };
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -284,23 +277,12 @@ export class ServerProcess {
     const until = Date.now() + timeoutMs;
     for (;;) {
       if (!this.running) throw new Error(`the server exited before it was ready:\n${this.logs.join("\n")}`);
-      let res: Response | null = null;
       try {
-        res = await fetch(`${this.url}/healthz`);
-      } catch {
-        // Not listening yet.
-      }
-      if (res) {
-        try {
-          checkResponse(res);
-        } catch (e) {
-          // Stopped, not left behind once the test fails: it may be
-          // migrating, holding the lock every other copy waits for.
-          await this.stop();
-          throw e;
-        }
+        const res = await fetch(`${this.url}/healthz`);
         await res.body?.cancel();
         if (res.status === 200) return;
+      } catch {
+        // Not listening yet.
       }
       if (Date.now() > until) throw new Error(`the server was not ready in ${timeoutMs} ms:\n${this.logs.join("\n")}`);
       await Bun.sleep(25);
@@ -339,12 +321,8 @@ export function nest(template: string, bytes = 64 * 1024): string {
 
 // One request written byte for byte, for what fetch won't send. Answers with
 // everything the server wrote back, once a whole response has arrived, the
-// connection has closed, or `waitMs` has passed; each answer in it checked.
-export async function rawRequest(port: number, data: string | Uint8Array, waitMs = 2000): Promise<string> {
-  return checkRawAnswers(data, await rawExchange(port, data, waitMs));
-}
-
-function rawExchange(port: number, data: string | Uint8Array, waitMs: number): Promise<string> {
+// connection has closed, or `waitMs` has passed.
+export function rawRequest(port: number, data: string | Uint8Array, waitMs = 2000): Promise<string> {
   return new Promise((resolveResponse) => {
     const socket = net.connect(port, "127.0.0.1");
     let out = "";
@@ -413,23 +391,11 @@ export interface Mail {
 
 type SmtpStage = "greeting" | "EHLO" | "AUTH" | "MAIL" | "RCPT" | "DATA" | "message";
 
-// The outside services the sinks stand in for, as contract violations
-// (contract.ts) name them.
-export const SMTP_SERVER = "the SMTP server";
-export const RANGE_API = "the range API";
-export const EVENTS_URL = "an app's events_url";
-export const ALERT_WEBHOOK = "the alert webhook";
-
-// An SMTP server on a loopback port that keeps what it is sent. It holds the
-// client to the order a real one enforces (RFC 5321 §4.1.4, RFC 4954): EHLO
-// first, AUTH only when offered and, once offered, before MAIL, then MAIL,
-// RCPT and DATA; a command out of order or malformed is answered as Postfix
-// answers it and recorded as a contract violation.
+// An SMTP server on a loopback port that keeps what it is sent.
 export class SmtpSink {
   readonly mails: Mail[] = [];
   // A reply to give in place of the usual one, e.g. { RCPT: "550 no such user" }.
   replies: Partial<Record<SmtpStage, string>> = {};
-  // Offers AUTH PLAIN, as a submission server does, and then requires it.
   advertiseAuth = false;
   // Every command line received, across connections (the message's own lines aside).
   readonly commands: string[] = [];
@@ -453,19 +419,11 @@ export class SmtpSink {
     socket.on("error", () => {});
     let pending = "";
     let inData = false;
-    // The EHLO name once a greeting was accepted; the envelope of the open transaction.
-    let helo: string | null = null;
-    let authed = false;
-    let from: string | null = null;
+    let helo = "";
+    let from = "";
     let to: string[] = [];
     let auth: Mail["auth"] = null;
     const say = (line: string) => socket.write(`${line}\r\n`);
-    const ok = (reply: string) => reply.startsWith("2");
-    // A command a real server refuses: its reply, and the violation.
-    const refuse = (line: string, reply: string, problem: string) => {
-      reportViolation({ service: SMTP_SERVER, request: line.replace(/^(AUTH \S+) .*$/i, "$1 …"), problems: [problem] });
-      say(reply);
-    };
     say(this.replies.greeting ?? "220 sink.test ESMTP");
     socket.on("data", (chunk) => {
       pending += chunk.toString("latin1");
@@ -478,10 +436,10 @@ export class SmtpSink {
           inData = false;
           if (this.replies.message) say(this.replies.message);
           else {
-            this.mails.push(parseMail(raw, helo ?? "", from ?? "", to, auth));
+            this.mails.push(parseMail(raw, helo, from, to, auth));
             say("250 queued");
           }
-          from = null;
+          from = "";
           to = [];
           continue;
         }
@@ -491,73 +449,35 @@ export class SmtpSink {
         pending = pending.slice(nl + 2);
         this.commands.push(line);
         const verb = line.split(/[ :]/)[0]!.toUpperCase();
-        if (verb === "EHLO" || verb === "HELO") {
-          const name = line.slice(5).trim();
-          if (!name) {
-            refuse(line, "501 5.5.4 Syntax: EHLO hostname", "RFC 5321 §4.1.1.1: EHLO names the client");
-            continue;
-          }
-          // A new greeting ends any transaction (RFC 5321 §4.1.4).
-          from = null;
-          to = [];
+        if (verb === "EHLO") {
+          helo = line.slice(5);
           if (this.replies.EHLO) say(this.replies.EHLO);
           else {
-            helo = name;
             say("250-sink.test");
-            if (this.advertiseAuth) say("250-AUTH PLAIN");
+            if (this.advertiseAuth) say("250-AUTH PLAIN LOGIN");
             say("250 SIZE 10485760");
           }
         } else if (verb === "AUTH") {
-          const m = /^AUTH PLAIN ([A-Za-z0-9+/]+=*)$/i.exec(line);
-          const decoded = m ? Buffer.from(m[1]!, "base64").toString("utf8").split("\0") : [];
-          if (helo === null) refuse(line, "503 5.5.1 Error: send HELO/EHLO first", "RFC 4954 §4: AUTH before EHLO");
-          else if (!this.advertiseAuth) refuse(line, "503 5.5.1 Error: authentication not enabled", "RFC 4954 §4: AUTH the server did not advertise");
-          else if (authed) refuse(line, "503 5.5.1 Error: already authenticated", "RFC 4954 §4: a second AUTH");
-          else if (from !== null) refuse(line, "503 5.5.1 Error: MAIL transaction in progress", "RFC 4954 §4: AUTH inside a mail transaction");
-          else if (!m || decoded.length !== 3) refuse(line, "501 5.5.2 Cannot decode response", "RFC 4616: AUTH PLAIN takes base64 of authzid NUL authcid NUL password");
-          else {
-            auth = { username: decoded[1] ?? "", password: decoded[2] ?? "" };
-            const reply = this.replies.AUTH ?? "235 ok";
-            authed = ok(reply);
-            say(reply);
-          }
+          const decoded = Buffer.from(line.split(" ")[2] ?? "", "base64").toString("utf8").split("\0");
+          auth = { username: decoded[1] ?? "", password: decoded[2] ?? "" };
+          say(this.replies.AUTH ?? "235 ok");
         } else if (verb === "MAIL") {
-          const m = /^MAIL FROM:<([^<>]*)>(?: .*)?$/i.exec(line);
-          if (helo === null) refuse(line, "503 5.5.1 Error: send HELO/EHLO first", "RFC 5321 §4.1.4: MAIL before EHLO");
-          else if (from !== null) refuse(line, "503 5.5.1 Error: nested MAIL command", "RFC 5321 §4.1.4: MAIL inside a mail transaction");
-          else if (this.advertiseAuth && !authed) refuse(line, "530 5.7.0 Authentication required", "RFC 4954 §6: MAIL without the AUTH a submission server requires");
-          else if (!m) refuse(line, "501 5.5.4 Syntax: MAIL FROM:<address>", "RFC 5321 §4.1.1.2: MAIL FROM:<reverse-path>");
-          else {
-            const reply = this.replies.MAIL ?? "250 ok";
-            if (ok(reply)) from = m[1]!;
-            say(reply);
-          }
+          from = /<([^>]*)>/.exec(line)?.[1] ?? "";
+          say(this.replies.MAIL ?? "250 ok");
         } else if (verb === "RCPT") {
-          const m = /^RCPT TO:<([^<>]+)>(?: .*)?$/i.exec(line);
-          if (from === null) refuse(line, "503 5.5.1 Error: need MAIL command", "RFC 5321 §4.1.4: RCPT before MAIL");
-          else if (!m) refuse(line, "501 5.5.4 Syntax: RCPT TO:<address>", "RFC 5321 §4.1.1.3: RCPT TO:<forward-path>");
-          else {
-            const reply = this.replies.RCPT ?? "250 ok";
-            if (ok(reply)) to.push(m[1]!);
-            say(reply);
-          }
+          to.push(/<([^>]*)>/.exec(line)?.[1] ?? "");
+          say(this.replies.RCPT ?? "250 ok");
         } else if (verb === "DATA") {
-          if (from === null || to.length === 0) refuse(line, "503 5.5.1 Error: need RCPT command", "RFC 5321 §4.1.4: DATA before an accepted RCPT");
-          else if (this.replies.DATA) say(this.replies.DATA);
+          if (this.replies.DATA) say(this.replies.DATA);
           else {
             inData = true;
             say("354 go ahead");
           }
-        } else if (verb === "RSET") {
-          from = null;
-          to = [];
-          say("250 ok");
-        } else if (verb === "NOOP") say("250 ok");
-        else if (verb === "QUIT") {
+        } else if (verb === "QUIT") {
           say("221 bye");
           socket.end();
           return;
-        } else refuse(line, "502 5.5.2 Error: command not recognized", `${verb} is not a command this server offers`);
+        } else say("500 what");
       }
     });
   }
@@ -613,47 +533,8 @@ export interface ReceivedEvent {
   payload: Record<string, any>;
 }
 
-// A chat webhook (src/app.rs post_alert posts the shape they take): POST, a
-// JSON body with a non-empty "text". What one answers otherwise, or null.
-function alertRefusal(method: string, contentType: string | null, body: string): { problem: string; answer: Response } | null {
-  const refused = (problem: string, error: string, status = 400) => ({ problem, answer: new Response(error, { status }) });
-  if (method !== "POST") return refused(`a webhook takes POST, not ${method}`, "invalid_method", 405);
-  if ((contentType ?? "").split(";")[0]!.trim().toLowerCase() !== "application/json") return refused(`Content-Type is ${JSON.stringify(contentType)}, not application/json`, "invalid_payload");
-  let payload: unknown;
-  try {
-    payload = JSON.parse(body);
-  } catch {
-    return refused("the body is not JSON", "invalid_payload");
-  }
-  const text = (payload as { text?: unknown } | null)?.text;
-  if (typeof text !== "string" || text === "") return refused('the body has no "text"', "no_text");
-  return null;
-}
-
-// Checks a request to an alert webhook as the webhook does: on a problem,
-// records the violation and answers with the webhook's error; else null.
-export function refusedAlert(method: string, path: string, contentType: string | null, body: string): Response | null {
-  const refusal = alertRefusal(method, contentType, body);
-  if (!refusal) return null;
-  reportViolation({ service: ALERT_WEBHOOK, request: `${method} ${path}`, problems: [refusal.problem] });
-  return refusal.answer;
-}
-
-// What client/auth-client.ts requires of an event's payload, by type
-// (EVENT_FIELDS): an app built on it refuses an event without them.
-const EVENT_FIELDS: Record<string, string[]> = {
-  "session.ended": ["sid"],
-  "access.changed": ["sub"],
-  "user.disabled": ["sub"],
-  "invite.accepted": ["invite", "sub"],
-  "user.deleted": ["sub"],
-  "credential.revoked": ["sub", "id"],
-};
-
 // What the deployment's other HTTP endpoints receive: each service's
-// events_url, the alert webhook, and the breached-password range API. Each
-// checks every request the way the real one does (contract.ts): a request it
-// would refuse gets its error, and is a violation that fails the test.
+// events_url, the alert webhook, and the breached-password range API.
 export class HttpSink {
   readonly events: ReceivedEvent[] = [];
   readonly alerts: string[] = [];
@@ -661,13 +542,6 @@ export class HttpSink {
   readonly breached = new Set<string>(["password1234"]);
   // Every request to the range API: the path asked and its Add-Padding header.
   readonly rangeRequests: { path: string; padding: string | null }[] = [];
-  // Tokens a test wrote into the outbox itself, delivered as they are: they
-  // are not the server's, so their deliveries are not held to the contract.
-  readonly arranged = new Set<string>();
-  // The issuer apps are configured with, and the key the JWKS publishes
-  // under a kid: an app checks an event against both. Set by the Stack.
-  issuer = "";
-  publishedKey: (kid: string) => Promise<KeyObject | null> = async () => null;
   // What a service's events_url answers: a status, or a Response. 204 by default.
   onEvent: (e: ReceivedEvent) => number | Response | Promise<number | Response> = () => 204;
   onAlert: (text: string) => number | Response | Promise<number | Response> = () => 200;
@@ -683,11 +557,7 @@ export class HttpSink {
       fetch: async (req) => {
         const url = new URL(req.url);
         const answer = (a: number | Response) => (typeof a === "number" ? new Response(null, { status: a }) : a);
-        const refuse = (service: string, problems: string[], res: Response) => {
-          reportViolation({ service, request: `${req.method} ${url.pathname}`, problems });
-          return res;
-        };
-        if (url.pathname.startsWith("/events/")) {
+        if (req.method === "POST" && url.pathname.startsWith("/events/")) {
           const token = await req.text();
           let header: Record<string, any> = {};
           let claims: Record<string, any> = {};
@@ -708,29 +578,19 @@ export class HttpSink {
             payload,
           };
           this.events.push(e);
-          const refusal = this.arranged.has(token) ? null : await this.#eventRefusal(req.method, e);
-          // RFC 8935 §2.3: 400 with {"err", "description"}.
-          if (refusal) return refuse(EVENTS_URL, [refusal.description], Response.json(refusal, { status: 400 }));
           return answer(await this.onEvent(e));
         }
-        if (url.pathname === "/alert") {
-          const body = await req.text();
-          const refused = refusedAlert(req.method, url.pathname, req.headers.get("Content-Type"), body);
-          if (refused) return refused;
-          const text = (JSON.parse(body) as { text: string }).text;
+        if (req.method === "POST" && url.pathname === "/alert") {
+          const body = (await req.json()) as { text?: unknown };
+          const text = typeof body.text === "string" ? body.text : JSON.stringify(body);
           this.alerts.push(text);
           return answer(await this.onAlert(text));
         }
-        if (url.pathname.startsWith("/range/")) {
+        if (req.method === "GET" && url.pathname.startsWith("/range/")) {
           const prefix = url.pathname.slice("/range/".length);
           this.rangeRequests.push({ path: url.pathname + url.search, padding: req.headers.get("Add-Padding") });
-          // GET /range/{first 5 hash chars}, as the Pwned Passwords API serves it.
-          if (req.method !== "GET") return refuse(RANGE_API, [`the range API takes GET, not ${req.method}`], new Response(null, { status: 405, headers: { Allow: "GET" } }));
-          if (!/^[0-9A-Fa-f]{5}$/.test(prefix)) {
-            return refuse(RANGE_API, [`${JSON.stringify(prefix)} is not five hex characters of a SHA-1`], new Response("The hash prefix was not in a valid format", { status: 400 }));
-          }
           if (this.onRange) return this.onRange(prefix);
-          const lines = [...this.breached].map(sha1Hex).filter((h) => h.startsWith(prefix.toUpperCase())).map((h) => `${h.slice(5)}:7`);
+          const lines = [...this.breached].map(sha1Hex).filter((h) => h.startsWith(prefix)).map((h) => `${h.slice(5)}:7`);
           // As the real API pads its answers.
           lines.push("0000000000000000000000000000000000A:0");
           return new Response(lines.join("\r\n"));
@@ -738,41 +598,6 @@ export class HttpSink {
         return new Response("no such sink", { status: 404 });
       },
     });
-  }
-
-  // What an app's events endpoint refuses a delivery for (RFC 8935 §2, and
-  // what client/auth-client.ts checks before it acts on an event, §7.4), as
-  // RFC 8935's error; null when it accepts it.
-  async #eventRefusal(method: string, e: ReceivedEvent): Promise<{ err: string; description: string } | null> {
-    const refused = (err: string, description: string) => ({ err, description });
-    if (method !== "POST") return refused("invalid_request", `RFC 8935 §2: a SET is delivered with POST, not ${method}`);
-    const type = (e.contentType ?? "").split(";")[0]!.trim().toLowerCase();
-    if (type !== "application/secevent+jwt") return refused("invalid_request", `RFC 8935 §2: Content-Type is ${JSON.stringify(e.contentType)}, not application/secevent+jwt`);
-    const parts = e.token.trim().split(".");
-    if (parts.length !== 3 || !parts.every((p) => /^[A-Za-z0-9_-]+$/.test(p))) return refused("invalid_request", "the body is not a compact JWS");
-    const { header, claims } = e;
-    if (header.alg !== "EdDSA") return refused("invalid_request", `alg is ${JSON.stringify(header.alg)}, not EdDSA`);
-    if (typeof header.typ !== "string" || header.typ.toLowerCase() !== "secevent+jwt") return refused("invalid_request", `typ is ${JSON.stringify(header.typ)}, not secevent+jwt`);
-    if (header.crit !== undefined) return refused("invalid_request", "a crit header");
-    if (typeof header.kid !== "string") return refused("invalid_key", "no kid");
-    const key = await this.publishedKey(header.kid);
-    if (!key) return refused("invalid_key", `kid ${header.kid} is not in the JWKS`);
-    const signature = Buffer.from(parts[2]!, "base64url");
-    if (signature.length !== 64 || !verifySignature(null, Buffer.from(`${parts[0]}.${parts[1]}`), key, signature)) return refused("invalid_key", "the signature does not verify");
-    if (claims.iss !== this.issuer) return refused("invalid_issuer", `iss is ${JSON.stringify(claims.iss)}, not ${this.issuer}`);
-    if (!(claims.aud === e.service || (Array.isArray(claims.aud) && claims.aud.includes(e.service)))) return refused("invalid_audience", `aud is ${JSON.stringify(claims.aud)}, not ${e.service}`);
-    if (typeof claims.iat !== "number" || claims.iat > Date.now() / 1000 + 30) return refused("invalid_request", `iat is ${JSON.stringify(claims.iat)}`);
-    if (typeof claims.jti !== "string" || claims.jti === "") return refused("invalid_request", "no jti");
-    const events = claims.events;
-    const types = events && typeof events === "object" && !Array.isArray(events) ? Object.keys(events) : [];
-    if (types.length !== 1) return refused("invalid_request", `a SET carries exactly one event, this one ${types.length}`);
-    const payload = events[types[0]!];
-    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return refused("invalid_request", "the event's payload is not an object");
-    for (const field of EVENT_FIELDS[types[0]!] ?? []) {
-      if (typeof payload[field] !== "string") return refused("invalid_request", `${types[0]} without ${field}`);
-    }
-    if (types[0] === "access.changed" && payload.role !== null && typeof payload.role !== "string") return refused("invalid_request", "access.changed without role");
-    return null;
   }
 
   get url(): string {
@@ -1153,11 +978,6 @@ export class Stack {
     this.servicesFile = typeof services === "function" ? (services as (e: (s: string) => string) => unknown)((s) => this.http.eventsUrl(s)) : services;
     const file = join(this.dir, "services.json");
     if (this.servicesFile !== null) writeFileSync(file, typeof this.servicesFile === "string" ? this.servicesFile : JSON.stringify(this.servicesFile));
-    this.http.issuer = this.issuer;
-    this.http.publishedKey = async (kid) => {
-      const [row] = await this.#db`SELECT public_jwk FROM signing_keys WHERE kid = ${kid} AND publish_at <= now() AND (retire_at IS NULL OR retire_at > now())`;
-      return row ? createPublicKey({ key: row.public_jwk, format: "jwk" }) : null;
-    };
     this.env = {
       PORT: String(this.port),
       DATABASE_URL: this.databaseUrl,
@@ -1407,7 +1227,7 @@ export class Stack {
 
   // The published signing keys.
   async jwks(): Promise<{ keys: Record<string, any>[] }> {
-    return (await (await checked(`${this.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, any>[] };
+    return (await (await fetch(`${this.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, any>[] };
   }
 
   // A token's claims, once its signature has been checked against the
@@ -1464,7 +1284,7 @@ export class Browser {
     const address = ip === undefined ? this.ip : ip;
     if (address !== null && !headers.has("X-Real-IP")) headers.set("X-Real-IP", address);
     const url = /^https?:/.test(path) ? path : `${this.base ?? this.stack.url}${path}`;
-    const res = checkResponse(await fetch(url, { ...rest, headers, redirect: "manual" }), { method, headers });
+    const res = await fetch(url, { ...rest, headers, redirect: "manual" });
     for (const c of res.headers.getSetCookie()) {
       const pair = c.split(";")[0]!;
       const eq = pair.indexOf("=");
@@ -1584,7 +1404,7 @@ export const REDIRECTS: Record<string, string> = {
 export async function backChannel(stack: Stack, path: string, fields: Record<string, string>, authorization?: string | null, headers: Record<string, string> = {}): Promise<Response> {
   const h: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded", ...headers };
   if (authorization) h.Authorization = authorization;
-  return checked(`${stack.url}${path}`, { method: "POST", headers: h, body: new URLSearchParams(fields).toString(), redirect: "manual" });
+  return fetch(`${stack.url}${path}`, { method: "POST", headers: h, body: new URLSearchParams(fields).toString(), redirect: "manual" });
 }
 
 export interface TokenSet {

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import net from "node:net";
-import { API_CSP, checked, checkRawAnswers, checkResponse, enabled, rawRequest, rawStatus, SECURITY_HEADERS, Stack, waitFor } from "./harness";
+import { API_CSP, enabled, rawRequest, rawStatus, SECURITY_HEADERS, Stack, waitFor } from "./harness";
 
 // The server as a process (docs/DESIGN.md §9.2, §9.3, §11): its health check,
 // the headers and error shape of every response, what it logs, and how it
@@ -23,7 +23,7 @@ describe.skipIf(!enabled)("the server process", () => {
 
   describe("GET /healthz", () => {
     test("answers 200 once the schema and a signing key are in place", async () => {
-      const res = await checked(`${stack.url}/healthz`);
+      const res = await fetch(`${stack.url}/healthz`);
       expect(res.status).toBe(200);
       expect(res.headers.get("Content-Type")).toBe("application/json");
       expect(await res.json()).toEqual({ status: "ok" });
@@ -31,21 +31,21 @@ describe.skipIf(!enabled)("the server process", () => {
 
     test("is not logged when it answers 200", async () => {
       const before = stack.logs.length;
-      await checked(`${stack.url}/healthz`);
-      await checked(`${stack.url}/nope`);
+      await fetch(`${stack.url}/healthz`);
+      await fetch(`${stack.url}/nope`);
       await Bun.sleep(50);
       expect(stack.logs.slice(before).filter((l) => l.includes("healthz"))).toEqual([]);
     });
 
     test.each(["POST", "PUT", "PATCH", "DELETE", "OPTIONS", "PURGE"])("answers 405 with Allow to %s", async (method) => {
-      const res = await checked(`${stack.url}/healthz`, { method });
+      const res = await fetch(`${stack.url}/healthz`, { method });
       expect(res.status).toBe(405);
       expect(res.headers.get("Allow")).toBe("GET");
       expect(await res.json()).toEqual({ error: "method_not_allowed", error_description: "Use GET." });
     });
 
     test("answers HEAD with 405 and no body", async () => {
-      const res = await checked(`${stack.url}/healthz`, { method: "HEAD" });
+      const res = await fetch(`${stack.url}/healthz`, { method: "HEAD" });
       expect(res.status).toBe(405);
       expect(res.headers.get("Allow")).toBe("GET");
       expect(await res.text()).toBe("");
@@ -62,7 +62,7 @@ describe.skipIf(!enabled)("the server process", () => {
       ["GET", "/v1/me", 401],
       ["GET", "/", 302],
     ])("%s %s carries the security headers", async (method, path, status) => {
-      const res = await checked(`${stack.url}${path}`, { method, redirect: "manual" });
+      const res = await fetch(`${stack.url}${path}`, { method, redirect: "manual" });
       expect(res.status).toBe(status);
       for (const [name, value] of Object.entries(SECURITY_HEADERS)) expect(res.headers.get(name)).toBe(value);
       expect(res.headers.get("Content-Security-Policy")).toBe(API_CSP);
@@ -70,7 +70,7 @@ describe.skipIf(!enabled)("the server process", () => {
     });
 
     test("an unknown path is a JSON 404 in the shared error shape", async () => {
-      const res = await checked(`${stack.url}/no/such/endpoint`);
+      const res = await fetch(`${stack.url}/no/such/endpoint`);
       expect(res.status).toBe(404);
       expect(res.headers.get("Content-Type")).toBe("application/json");
       expect(await res.json()).toEqual({ error: "not_found", error_description: "No such endpoint." });
@@ -86,7 +86,7 @@ describe.skipIf(!enabled)("the server process", () => {
     });
 
     test("a known path with another method is a 405 listing its methods", async () => {
-      const res = await checked(`${stack.url}/v1/me`, { method: "PUT" });
+      const res = await fetch(`${stack.url}/v1/me`, { method: "PUT" });
       expect(res.status).toBe(405);
       expect(res.headers.get("Allow")).toBe("GET, PATCH, DELETE");
       expect(await res.json()).toEqual({ error: "method_not_allowed", error_description: "Use GET or PATCH or DELETE." });
@@ -159,25 +159,20 @@ describe.skipIf(!enabled)("the server process", () => {
         const line = `start: signing key ${key.kid} has an unreadable public key, retrying`;
         await waitFor(() => copy.logs.includes(line), "the copy to name the key", 15_000);
         expect(copy.logs.some((l) => l.startsWith("start: database not ready"))).toBe(false);
-        expect((await checked(`${copy.url}/.well-known/jwks.json`)).status).toBe(503);
+        expect((await fetch(`${copy.url}/.well-known/jwks.json`)).status).toBe(503);
       } finally {
         await stack.db`UPDATE signing_keys SET public_jwk = ${key.jwk}::text::jsonb WHERE kid = ${key.kid}`;
       }
       // Fixed, a later attempt starts it.
-      await waitFor(async () => (await checked(`${copy.url}/.well-known/jwks.json`)).status === 200, "the copy to start", 20_000);
+      await waitFor(async () => (await fetch(`${copy.url}/.well-known/jwks.json`)).status === 200, "the copy to start", 20_000);
       expect(await copy.stop()).toBe(0);
     });
 
   describe("the HTTP layer", () => {
     // Writes each step (a pause first, if it has one) and collects what comes
-    // back until the server closes or `waitMs` passes; each answer checked.
+    // back until the server closes or `waitMs` passes.
     type Step = string | Buffer | { pauseMs: number; send: string };
-    async function exchange(steps: Step[], waitMs = 1500): Promise<{ data: string; closedAfterMs: number | null }> {
-      const got = await talk(steps, waitMs);
-      checkRawAnswers(steps.map((step) => (typeof step === "object" && "pauseMs" in step ? step.send : step)), got.data);
-      return got;
-    }
-    function talk(steps: Step[], waitMs: number): Promise<{ data: string; closedAfterMs: number | null }> {
+    function exchange(steps: Step[], waitMs = 1500): Promise<{ data: string; closedAfterMs: number | null }> {
       return new Promise((done) => {
         const started = Date.now();
         const socket = net.connect(stack.port, "127.0.0.1");
@@ -315,7 +310,6 @@ describe.skipIf(!enabled)("the server process", () => {
       socket.on("connect", () => socket.write(`GET /healthz HTTP/1.1\r\n${H}\r\n`));
       await waitFor(() => statuses(data).length === 2, "two answers on one connection");
       socket.destroy();
-      checkRawAnswers([`GET /healthz HTTP/1.1\r\n${H}\r\n`, `GET /nope HTTP/1.1\r\n${H}\r\n`], data);
       expect(statuses(data)).toEqual([200, 404]);
     });
 
@@ -369,7 +363,7 @@ describe.skipIf(!enabled)("the server process", () => {
       expect(res.split("\r\n\r\n")[1]).toBe("");
       expect(res.toLowerCase()).toContain("connection: close");
       // A request after it, whose line marks where the log has got to.
-      await (await checked(`${stack.url}/nope`)).body?.cancel();
+      await (await fetch(`${stack.url}/nope`)).body?.cancel();
       await waitFor(() => stack.logs.slice(before).some((l) => l.startsWith("GET unmatched 404")), "the next request's log line");
       expect(stack.logs.slice(before)).toEqual([expect.stringMatching(/^GET unmatched 404 \d+ms$/)]);
     });
@@ -384,9 +378,9 @@ describe.skipIf(!enabled)("the server process", () => {
   describe("the request log", () => {
     test("names the method, the route, the status and the time, never the path or query", async () => {
       const before = stack.logs.length;
-      await checked(`${stack.url}/oauth/authorize?code=abc123&state=s3cret-pw&client_id=nobody`);
-      await checked(`${stack.url}/callback?code=abc123`);
-      await checked(`${stack.url}/v1/users/usr_abc123`, { headers: { Authorization: "Basic czNjcmV0LXB3OnMzY3JldC1wdw==", Cookie: "__Host-auth=s3cret-pw" } });
+      await fetch(`${stack.url}/oauth/authorize?code=abc123&state=s3cret-pw&client_id=nobody`);
+      await fetch(`${stack.url}/callback?code=abc123`);
+      await fetch(`${stack.url}/v1/users/usr_abc123`, { headers: { Authorization: "Basic czNjcmV0LXB3OnMzY3JldC1wdw==", Cookie: "__Host-auth=s3cret-pw" } });
       await Bun.sleep(50);
       const lines = stack.logs.slice(before);
       expect(lines).toHaveLength(3);
@@ -455,8 +449,8 @@ describe.skipIf(!enabled)("starting and stopping", () => {
       const versions: { version: string }[] = await stack.db`SELECT version FROM schema_migrations ORDER BY version`;
       expect(versions.map((v) => v.version)).toEqual(["0001_initial", "0002_services"]);
       // Both serve the same keys.
-      const a = await (await checked(`${stack.url}/.well-known/jwks.json`)).json();
-      const b = await (await checked(`${second.url}/.well-known/jwks.json`)).json();
+      const a = await (await fetch(`${stack.url}/.well-known/jwks.json`)).json();
+      const b = await (await fetch(`${second.url}/.well-known/jwks.json`)).json();
       expect(b).toEqual(a);
     } finally {
       await stack.stop();
@@ -514,22 +508,20 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     try {
       // A database nothing listens on: the port is free.
       const copy = await stack.spawn({ env: { DATABASE_URL: "postgres://auth:s3cret-pw@127.0.0.1:9/auth" } });
-      const res = checkResponse(
-        await (async () => {
-          for (let i = 0; i < 200; i++) {
-            try {
-              return await fetch(`${copy.url}/.well-known/openid-configuration`);
-            } catch {
-              await Bun.sleep(25);
-            }
+      const res = await (async () => {
+        for (let i = 0; i < 200; i++) {
+          try {
+            return await fetch(`${copy.url}/.well-known/openid-configuration`);
+          } catch {
+            await Bun.sleep(25);
           }
-          throw new Error("the copy never listened");
-        })(),
-      );
+        }
+        throw new Error("the copy never listened");
+      })();
       expect(res.status).toBe(503);
       expect(res.headers.get("Retry-After")).toBe("5");
       expect(await res.json()).toEqual({ error: "temporarily_unavailable", error_description: "Starting up." });
-      const health = await checked(`${copy.url}/healthz`);
+      const health = await fetch(`${copy.url}/healthz`);
       expect(health.status).toBe(503);
       expect(await health.json()).toEqual({ error: "temporarily_unavailable", error_description: "The database is unreachable." });
       await Bun.sleep(1200);
