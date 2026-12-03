@@ -170,9 +170,9 @@ mod tests {
     }
 
     #[test]
-    fn a_hash_bun_made_verifies() {
-        // Bun.password.hash("x", { algorithm: "argon2id", memoryCost: 19456, timeCost: 2 }),
-        // as the service hashed passwords on Bun.
+    fn a_hash_from_another_implementation_verifies() {
+        // An argon2id hash of "x" at today's parameters, made by another
+        // implementation: hashes already in the database keep verifying.
         let theirs = "$argon2id$v=19$m=19456,t=2,p=1$vNg9W7OgVF8aCCsLfUZxdUk2h7ICcETNml3jH3OShzg$CTn+rQG9jfILMgxKJ0uJzGsVs158tuy5JW7RdZo65os";
         assert!(verify_blocking("x", theirs));
         assert!(!verify_blocking("y", theirs));

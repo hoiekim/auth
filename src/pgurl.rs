@@ -1,10 +1,8 @@
-//! DATABASE_URL, read the way Bun's SQL client reads it (Bun 1.4.4's
-//! `internal/sql/options.ts`, for the postgres adapter given a URL and
-//! `{ max: 5 }`), as the service read it on Bun, so that a connection string
-//! keeps its meaning: which query keys are the client's, which go to Postgres
-//! as startup settings, how `sslmode` reads, and the `PG*` variables it falls
-//! back on. `tests/database_urls.json` records what Bun made of each case,
-//! and is now edited by hand; the tests below hold this reading to it.
+//! DATABASE_URL, read so that a deployment's connection string keeps its
+//! meaning: which query keys are the client's, which go to Postgres as
+//! startup settings, how `sslmode` reads, and the `PG*` variables it falls
+//! back on. `tests/database_urls.json` records the reading of each case, and
+//! is edited by hand; the tests below hold this reading to it.
 
 use std::time::Duration;
 
@@ -155,7 +153,7 @@ pub fn parse(target: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Setti
     })
 }
 
-/// `new URL(value)`, with Bun's second try for a URL whose host is missing
+/// `new URL(value)`, with a second try for a URL whose host is missing
 /// (`postgres://user@/db`, `postgres://:5432/db`): `localhost` put in its
 /// place, and the host then left to the query, `PGHOST` or the default.
 fn server_url(target: &str) -> Result<(Url, String), Refusal> {
@@ -222,7 +220,7 @@ impl Query {
     }
 }
 
-/// libpq's keywords for its own connection that Bun reads past.
+/// libpq's keywords for its own connection, read past.
 fn ignored(key: &str, value: &str) -> bool {
     match key {
         "keepalives"
@@ -311,7 +309,7 @@ fn ssl_mode(value: &str) -> Result<SslMode, Refusal> {
     })
 }
 
-/// `decodeURIComponent` of a part of the URL, which Bun lets throw.
+/// `decodeURIComponent` of a part of the URL: a bad escape refuses the URL.
 fn decode_if_valid(value: &str) -> Result<Option<String>, Refusal> {
     if value.is_empty() {
         return Ok(None);
@@ -369,9 +367,8 @@ mod tests {
         }
     }
 
-    /// The recorded answer for each case: what Bun's
-    /// `new SQL(url, { max: 5 }).options` held with that environment, or that
-    /// it threw.
+    /// The recorded answer for each case: the settings read with that
+    /// environment, or that the URL is refused.
     #[test]
     fn reads_each_case_as_recorded() {
         let cases: Value = serde_json::from_str(include_str!("../tests/database_urls.json")).expect("the cases");
@@ -414,7 +411,7 @@ mod tests {
                     })
                 }
             };
-            assert_eq!(got, case["bun"], "{url} with {env:?}");
+            assert_eq!(got, case["expected"], "{url} with {env:?}");
         }
     }
 

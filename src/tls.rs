@@ -2,15 +2,15 @@
 //! HTTPS the alert webhook, event URLs and the breached-password range API.
 //! Trust is the bundled public roots, the host's own store (where
 //! `SSL_CERT_FILE` points, if set), and the PEM file `NODE_EXTRA_CA_CERTS`
-//! names, as Bun reads it: where a deployment adds a private CA.
+//! names: where a deployment adds a private CA.
 //!
 //! A certificate is checked by rustls, and then, where rustls refuses one,
-//! accepted in the two cases Bun's TLS library (OpenSSL's rules) accepts it:
-//! a trusted self-signed root sent as the server's own certificate, even one
-//! marked as a CA, which is how Postgres's documentation has a self-signed
-//! certificate made and pinned; and a host name in the subject's common name
-//! when the certificate names no DNS names. A CA-issued certificate marked as
-//! a CA is still refused.
+//! accepted in the two cases OpenSSL's rules accept it: a trusted
+//! self-signed root sent as the server's own certificate, even one marked as
+//! a CA, which is how Postgres's documentation has a self-signed certificate
+//! made and pinned; and a host name in the subject's common name when the
+//! certificate names no DNS names. A CA-issued certificate marked as a CA is
+//! still refused.
 
 use std::sync::{Arc, OnceLock};
 
@@ -66,13 +66,13 @@ pub fn client_config() -> ClientConfig {
     (**shared).clone()
 }
 
-/// TLS to Postgres at one of DATABASE_URL's levels (src/pgurl.rs), as
-/// Bun's SQL client makes it: `prefer` and `require` encrypt without
-/// checking the certificate, `verify-ca` checks its chain but not its name,
-/// and `verify-full` both. A file `sslrootcert` names is then the only root
-/// trusted. A client certificate is offered when it and its key are both
-/// named. The files are read for each connection, so one that can't be read
-/// fails the connection, not the start.
+/// TLS to Postgres at one of DATABASE_URL's levels (src/pgurl.rs): `prefer`
+/// and `require` encrypt without checking the certificate, `verify-ca`
+/// checks its chain but not its name, and `verify-full` both. A file
+/// `sslrootcert` names is then the only root trusted. A client certificate
+/// is offered when it and its key are both named. The files are read for
+/// each connection, so one that can't be read fails the connection, not the
+/// start.
 pub fn postgres_config(mode: SslMode, files: &TlsFiles) -> Result<ClientConfig, BoxError> {
     let provider = provider();
     let verifier: Arc<dyn ServerCertVerifier> = if mode >= SslMode::VerifyCa {
