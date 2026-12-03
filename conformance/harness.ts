@@ -4,10 +4,16 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { checked, checkRawAnswers, checkResponse } from "./header-policy";
 
 // The conformance suite's support: it starts the server as a deployment
 // would, as a process configured through its environment, and reaches it only
 // over HTTP, SMTP and Postgres: the binary `cargo build --release` makes.
+// Every answer read here is checked against the header policy
+// (header-policy.ts); a test that reads one itself uses `checked`,
+// `checkResponse` or `checkRawAnswers`.
+
+export { checked, checkRawAnswers, checkResponse };
 
 const ROOT = resolve(import.meta.dir, "..");
 
@@ -277,12 +283,16 @@ export class ServerProcess {
     const until = Date.now() + timeoutMs;
     for (;;) {
       if (!this.running) throw new Error(`the server exited before it was ready:\n${this.logs.join("\n")}`);
+      let res: Response | null = null;
       try {
-        const res = await fetch(`${this.url}/healthz`);
-        await res.body?.cancel();
-        if (res.status === 200) return;
+        res = await fetch(`${this.url}/healthz`);
       } catch {
         // Not listening yet.
+      }
+      if (res) {
+        checkResponse(res);
+        await res.body?.cancel();
+        if (res.status === 200) return;
       }
       if (Date.now() > until) throw new Error(`the server was not ready in ${timeoutMs} ms:\n${this.logs.join("\n")}`);
       await Bun.sleep(25);
@@ -321,8 +331,12 @@ export function nest(template: string, bytes = 64 * 1024): string {
 
 // One request written byte for byte, for what fetch won't send. Answers with
 // everything the server wrote back, once a whole response has arrived, the
-// connection has closed, or `waitMs` has passed.
-export function rawRequest(port: number, data: string | Uint8Array, waitMs = 2000): Promise<string> {
+// connection has closed, or `waitMs` has passed; each answer in it checked.
+export async function rawRequest(port: number, data: string | Uint8Array, waitMs = 2000): Promise<string> {
+  return checkRawAnswers(data, await rawExchange(port, data, waitMs));
+}
+
+function rawExchange(port: number, data: string | Uint8Array, waitMs: number): Promise<string> {
   return new Promise((resolveResponse) => {
     const socket = net.connect(port, "127.0.0.1");
     let out = "";
@@ -1227,7 +1241,7 @@ export class Stack {
 
   // The published signing keys.
   async jwks(): Promise<{ keys: Record<string, any>[] }> {
-    return (await (await fetch(`${this.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, any>[] };
+    return (await (await checked(`${this.url}/.well-known/jwks.json`)).json()) as { keys: Record<string, any>[] };
   }
 
   // A token's claims, once its signature has been checked against the
@@ -1284,7 +1298,7 @@ export class Browser {
     const address = ip === undefined ? this.ip : ip;
     if (address !== null && !headers.has("X-Real-IP")) headers.set("X-Real-IP", address);
     const url = /^https?:/.test(path) ? path : `${this.base ?? this.stack.url}${path}`;
-    const res = await fetch(url, { ...rest, headers, redirect: "manual" });
+    const res = checkResponse(await fetch(url, { ...rest, headers, redirect: "manual" }), { method, headers });
     for (const c of res.headers.getSetCookie()) {
       const pair = c.split(";")[0]!;
       const eq = pair.indexOf("=");
@@ -1404,7 +1418,7 @@ export const REDIRECTS: Record<string, string> = {
 export async function backChannel(stack: Stack, path: string, fields: Record<string, string>, authorization?: string | null, headers: Record<string, string> = {}): Promise<Response> {
   const h: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded", ...headers };
   if (authorization) h.Authorization = authorization;
-  return fetch(`${stack.url}${path}`, { method: "POST", headers: h, body: new URLSearchParams(fields).toString(), redirect: "manual" });
+  return checked(`${stack.url}${path}`, { method: "POST", headers: h, body: new URLSearchParams(fields).toString(), redirect: "manual" });
 }
 
 export interface TokenSet {

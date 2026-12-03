@@ -1,0 +1,5 @@
+# Every test file, the client's too, runs after conformance/preload.ts, which
+# fails a test for an answer that broke the server's header policy during it
+# (conformance/README.md).
+[test]
+preload = ["./conformance/preload.ts"]
