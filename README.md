@@ -63,6 +63,8 @@ break-glass CLI is `auth cli`.
 
 [`conformance/`](conformance) holds it to its behaviour: tests that start the
 server as a process and reach it only over HTTP, SMTP, the CLI and Postgres.
+[`conformance/README.md`](conformance/README.md) says how they check what it
+answers and what it sends out.
 
 ## Configuration
 
