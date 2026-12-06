@@ -4,11 +4,11 @@ import { join } from "node:path";
 import { Certificates, checked, enabled, PostgresFront, Stack, TEST_DATABASE_URL, waitFor, type Certificate, type ServerProcess } from "./harness";
 
 // DATABASE_URL (docs/DEPLOYMENT.md §3): how a connection string is read, and
-// TLS to Postgres. The server reads it as Bun's SQL client does (DESIGN §16):
-// which query keys are the client's, which go to Postgres as settings, how
-// sslmode reads, the PG* variables it falls back on, and which certificates
-// it accepts. A PostgresFront stands in for a Postgres that speaks TLS, in
-// front of the test database, and records what each connection did.
+// TLS to Postgres (DESIGN §16): which query keys are the client's, which go
+// to Postgres as settings, how sslmode reads, the PG* variables it falls back
+// on, and which certificates it accepts. A PostgresFront stands in for a
+// Postgres that speaks TLS, in front of the test database, and records what
+// each connection did.
 
 setDefaultTimeout(30_000);
 

@@ -1046,25 +1046,24 @@ header policy (`conformance/header-policy.ts`), and the fakes of the services
 it calls (the SMTP server, apps' `events_url`, the alert webhook, the range
 API) refuse what the real ones would (`conformance/README.md`).
 
-**What it kept from Bun.** The service was first written in TypeScript on
-Bun, and some of its behaviour came from that runtime rather than from its
-own code: how `DATABASE_URL` is read (`docs/DEPLOYMENT.md` §3: which
-parameters are the client's, which go to Postgres, `sslmode`, the `PG*`
-variables), which TLS certificates are accepted (OpenSSL's rules), how JSON
-and CBOR text are read (`JSON.parse`, `TextDecoder`), and how lengths are
-counted (UTF-16 units). The server reproduces those, so a deployment's
-configuration and what apps send keep their meaning.
-`tests/database_urls.json` records Bun's reading of each `DATABASE_URL`
-case; it is now edited by hand, and the server's tests check its reading
+**What deployments and apps rely on.** Some of the service's behaviour is
+not its own choice: how `DATABASE_URL` is read (`docs/DEPLOYMENT.md` §3:
+which parameters are the client's, which go to Postgres, `sslmode`, the
+`PG*` variables), which TLS certificates are accepted (OpenSSL's rules),
+how JSON and CBOR text are read (JavaScript's `JSON.parse` and
+`TextDecoder`), and how lengths are counted (UTF-16 units, as JavaScript
+counts them). The server keeps those, so a deployment's configuration and
+what apps send keep their meaning.
+`tests/database_urls.json` records the reading of each `DATABASE_URL`
+case; it is edited by hand, and the server's tests check its reading
 against it. One exception is deliberate: JSON nested more than 64 levels
 deep is not read, in a body, a file, an import line or a token (§9.4),
 though `JSON.parse` takes any depth. A 64 KiB body nested 32,000 levels deep
 would hold 9 MiB while it was answered, and a burst of them would take the
 server past the 64 MB limit (§10).
 
-**Dependencies.** With no runtime's built-ins to lean on, the server has
-crates in their place. These are all of `Cargo.toml`'s, which change
-together with this list:
+**Dependencies.** What the standard library doesn't give, crates do. These
+are all of `Cargo.toml`'s, which change together with this list:
 
 | What they give | Crates |
 |---|---|

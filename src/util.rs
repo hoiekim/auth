@@ -1,7 +1,7 @@
-//! JavaScript's rules, written out where the service keeps the behaviour it
-//! had on Bun (docs/DESIGN.md §16): strings (lengths in UTF-16 code units,
-//! what `trim` removes), `Date`, the encodings, and the URL helpers. A limit
-//! counted another way would accept or refuse an input it always refused or
+//! JavaScript's rules, written out where the service keeps them
+//! (docs/DESIGN.md §16): strings (lengths in UTF-16 code units, what `trim`
+//! removes), `Date`, the encodings, and the URL helpers. A limit counted
+//! another way would accept or refuse an input it always refused or
 //! accepted.
 
 use base64::Engine;
