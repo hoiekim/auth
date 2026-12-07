@@ -22,7 +22,10 @@ and `auth healthcheck` what its `HEALTHCHECK` runs.
 start the server applies pending migrations under an advisory lock and
 makes sure a signing key exists; until then `/healthz` answers 503 and every
 other request 503 with `Retry-After`, so a copy starting before Postgres
-waits for it rather than exiting.
+waits for it rather than exiting. A copy waiting for another's migration
+logs `migrate: waiting for the migration lock, held by Postgres backend
+<pid>`; if that backend belongs to no running copy,
+`SELECT pg_terminate_backend(<pid>)` frees the lock.
 
 **Stopping.** On SIGTERM the server stops accepting connections, finishes
 the requests in flight, closes its database pool and exits 0. The `CMD` is
