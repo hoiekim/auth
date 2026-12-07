@@ -117,14 +117,18 @@ impl App {
         let shared = self.shared.clone();
         if shared.mails_in_flight.load(Ordering::SeqCst) >= MAX_QUEUED_EMAILS {
             self.log("email dropped: the send queue is full");
+            self.alert("auth: email dropped: the send queue is full".into());
             return;
         }
         shared.mails_in_flight.fetch_add(1, Ordering::SeqCst);
+        let app = self.clone();
         tokio::spawn(async move {
             let slot = shared.mail_slots.clone().acquire_owned().await;
             // The mail module's own errors name an SMTP code and command and nothing else.
             if let Err(e) = shared.mailer.send(&msg).await {
-                log_line(shared.log_to_stderr, &format!("email failed: {}", e.0));
+                let reason = format!("email failed: {}", e.0);
+                log_line(shared.log_to_stderr, &reason);
+                app.alert(format!("auth: {reason}"));
             }
             drop(slot);
             shared.mails_in_flight.fetch_sub(1, Ordering::SeqCst);

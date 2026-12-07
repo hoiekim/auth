@@ -197,9 +197,13 @@ async fn serve() -> u8 {
     if let Ok(Some(jobs)) = starting.await {
         jobs.stop().await;
     }
-    // Emails and alerts the last requests raised go out, within the stop's
-    // grace period.
-    let _ = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(app.drain_mail(), app.drain_alerts()) }).await;
+    // Emails go out before alerts finish draining so a failing send can still
+    // post its alert within the stop's grace period.
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        app.drain_mail().await;
+        app.drain_alerts().await;
+    })
+    .await;
     app.pool.close();
     0
 }
