@@ -459,7 +459,7 @@ pub async fn post_reset(ctx: Ctx) -> Result<Response> {
     let (sending, ip) = (app.clone(), ctx.ip.clone());
     tokio::spawn(async move {
         if let Err(e) = send_reset_link(&sending, &login, ip.as_deref()).await {
-            sending.log(&format!("reset link failed: {}", e.name()));
+            sending.error(&format!("reset:{}", e.name()), &format!("reset link failed: {}", e.name()));
         }
     });
     Ok(reset_request_page(app, &ctx.req, Some(sent), 200))

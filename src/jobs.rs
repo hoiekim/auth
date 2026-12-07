@@ -67,7 +67,7 @@ pub fn start_jobs(app: &App) -> Jobs {
                 _ = outbox_stop.changed() => return,
             }
             if let Err(e) = deliver_due(&outbox_app, 20).await {
-                outbox_app.log(&format!("outbox delivery failed: {}", e.name()));
+                outbox_app.error(&format!("job:outbox:{}", e.name()), &format!("outbox delivery failed: {}", e.name()));
             }
         }
     });
@@ -88,7 +88,7 @@ pub fn start_jobs(app: &App) -> Jobs {
             }
             .await;
             if let Err(e) = pass {
-                hourly_app.log(&format!("housekeeping failed: {}", e.name()));
+                hourly_app.error(&format!("job:housekeeping:{}", e.name()), &format!("housekeeping failed: {}", e.name()));
             }
         }
     });
