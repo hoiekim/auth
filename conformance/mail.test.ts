@@ -595,7 +595,7 @@ describe.skipIf(!enabled)("alerts", () => {
     }
   });
 
-  test("an SMTP failure alerts by code and command only, without credentials or recipient", async () => {
+  test("an SMTP failure alerts by code and command only, without credentials or recipient, and dedupes within a minute", async () => {
     answer = () => new Response(null, { status: 204 });
     stack.smtp.advertiseAuth = true;
     stack.smtp.replies = { AUTH: "535 5.7.8 bad credentials" };
@@ -609,6 +609,7 @@ describe.skipIf(!enabled)("alerts", () => {
       await copy.ready();
       const user = await stack.user({ username: unique("mailfail") });
       const before = received.length;
+      const logsBefore = copy.logs.length;
       expect((await browserOn(stack, copy).form("/reset", { login: user.username })).status).toBe(200);
       const expected = "auth: email failed: smtp: server answered 535 to AUTH";
       const got = await waitFor(() => received.slice(before).find((r) => r.body.includes(expected)), "the mail-failure alert");
@@ -617,6 +618,17 @@ describe.skipIf(!enabled)("alerts", () => {
       expect(got.body).not.toContain(user.email!);
       expect(got.body).not.toContain("token=");
       expect(got.body).not.toContain("/reset/confirm");
+
+      // A second identical failure within the 60s cooldown logs again but does not re-alert;
+      // a subsequent un-throttled admin alert acts as a fence to prove no duplicate arrived.
+      expect((await browserOn(stack, copy).form("/reset", { login: user.username })).status).toBe(200);
+      await waitFor(
+        () => copy.logs.slice(logsBefore).filter((l) => l === "email failed: smtp: server answered 535 to AUTH").length === 2,
+        "the second failure log",
+      );
+      const fence = await alertVia(copy);
+      await waitFor(() => received.slice(before).some((r) => r.body.includes(fence)), "the fence alert");
+      expect(received.slice(before).filter((r) => r.body.includes(expected))).toHaveLength(1);
     } finally {
       stack.smtp.advertiseAuth = false;
       stack.smtp.replies = {};

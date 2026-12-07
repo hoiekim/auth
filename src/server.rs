@@ -162,7 +162,7 @@ pub async fn handle(app: &App, router: &Router, req: Request, ip: Option<String>
                             Ok(Err(e)) => e.name(),
                             _ => "Panic",
                         };
-                        app.log(&format!("{method} {name} threw {thrown}"));
+                        app.error(&format!("http:{method}:{name}:{thrown}"), &format!("{method} {name} threw {thrown}"));
                         error_response(500, "server_error", "Internal error.", &[])
                     }
                 }
