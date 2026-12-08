@@ -76,7 +76,10 @@ describe.skipIf(!enabled)("DATABASE_URL", () => {
       const page = await checked(`${copy.url}/.well-known/openid-configuration`);
       expect(page.status).toBe(503);
       expect(await page.json()).toEqual({ error: "temporarily_unavailable", error_description: "Starting up." });
-      expect(copy.logText()).not.toContain(stack.databasePassword);
+      // The password this copy was given, whichever it is.
+      const password = decodeURIComponent(new URL(url).password);
+      expect(password).not.toBe("");
+      expect(copy.logText()).not.toContain(password);
     } finally {
       await copy.stop();
     }

@@ -720,7 +720,7 @@ CREATE TABLE throttle (                               -- shared across every cop
 );
 ```
 
-**Housekeeping.** A job that runs at start and then hourly, in one copy at a time under the database's named lock `auth.housekeeping`, rotates the signing keys (§9.3) and does the following:
+**Housekeeping.** A job that runs at start and then hourly rotates the signing keys (§9.3), then, in one copy at a time under the database's named lock `auth.housekeeping`, does the following:
 - drops expired codes, tokens, sessions and `throttle` rows, and refresh tokens a day after they are revoked;
 - drops invitations never accepted, 30 days after they expire;
 - drops delivered and given-up `outbox` rows after 7 days;
@@ -791,7 +791,7 @@ CREATE TABLE throttle (                               -- shared across every cop
 - **Token signing:** Ed25519.
   - A new key is generated every 90 days, published in JWKS one day before it signs anything, and kept in JWKS for one day after it stops signing.
   - Apps cache JWKS for an hour and refetch on an unknown `kid`, so a rotation is invisible to them.
-  - Rotation runs in whichever copy takes the housekeeping lock first.
+  - Rotation runs in one transaction that is the database's only writer while it runs, so two copies rotate one after the other, and the second finds the first's key and has nothing to do.
 - **Encryption at rest:** private signing keys and TOTP secrets are encrypted with AES-256-GCM.
   - The key is `AUTH_ENCRYPTION_KEY`, 32 bytes, kept in the container's environment and never in the database. It is written `v<N>:<base64>`; a bare base64 key is version 1.
   - Ciphertext starts with its key's version (`v1:`), so the key can be rotated. `AUTH_DECRYPTION_KEYS` lists other versioned keys, which only decrypt.

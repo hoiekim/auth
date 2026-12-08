@@ -459,3 +459,124 @@ mod tests {
         }
     }
 }
+
+// Against a database of their own on TEST_DATABASE_URL (the administrator's
+// URL); skipped without it, as conformance/ is.
+#[cfg(test)]
+mod database_tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    async fn with_database<F: std::future::Future<Output = ()>>(name: &str, test: impl FnOnce(Client, Client) -> F) {
+        let Ok(url) = std::env::var("TEST_DATABASE_URL") else { return };
+        let admin = Client::connect_url(&url).await.unwrap();
+        let database = format!("migrate_{name}_{}", std::process::id());
+        let password = format!("pw{}", std::process::id());
+        admin.admin().drop_database_if_exists(&database).await.unwrap();
+        admin.admin().create_database(&database, &password).await.unwrap();
+        let (_, server) = url.split_once('@').unwrap();
+        let on = || crate::db::connect(&format!("database://{database}:{password}@{server}")).unwrap();
+        // One client migrates; the other stands for a second copy.
+        test(on(), on()).await;
+        admin.admin().drop_database(&database).await.unwrap();
+    }
+
+    // Whether another copy can take the lock within a few seconds.
+    async fn lock_is_free(other: &Client) -> bool {
+        for _ in 0..50 {
+            if let Some(guard) = other.try_lock(MIGRATE_LOCK).await.unwrap() {
+                guard.unlock().await.unwrap();
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    async fn table_count(client: &Client) -> usize {
+        client.describe().await.unwrap().len()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panic_while_migrating_leaves_the_lock_free() {
+        with_database("panic", |client, other| async move {
+            // A log line that can't be written panics, as println! does on a
+            // closed standard output, with the lock held. The task dies; the
+            // client lives on, as the server's does.
+            let task = tokio::spawn({
+                let client = client.clone();
+                async move { migrate(&client, |_| panic!("failed printing to stdout")).await }
+            });
+            assert!(task.await.unwrap_err().is_panic());
+            assert_eq!(table_count(&client).await, 1, "the panic came under the lock, after the first table");
+            assert!(lock_is_free(&other).await, "the migration lock outlived the panic");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_migration_dropped_while_it_holds_the_lock_leaves_it_free() {
+        with_database("dropped", |client, other| async move {
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let task = tokio::spawn({
+                let (client, gate) = (client.clone(), gate.clone());
+                async move {
+                    migrate(&client, |_| {
+                        gate.notify_one();
+                        std::thread::sleep(Duration::from_millis(200));
+                    })
+                    .await
+                }
+            });
+            // Stopped after the first table, before the last.
+            gate.notified().await;
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            let made = table_count(&client).await;
+            assert!((1..tables().len()).contains(&made), "the stop came under the lock, part way: {made} tables");
+            assert!(lock_is_free(&other).await, "the migration lock outlived the dropped future");
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_copy_waiting_for_the_lock_says_so_and_leaves_no_waiter() {
+        with_database("waiting", |client, other| async move {
+            let held = other.lock(MIGRATE_LOCK).await.unwrap();
+            let lines = Mutex::new(Vec::new());
+            let waited = tokio::time::timeout(Duration::from_millis(1500), migrate(&client, |l| lines.lock().unwrap().push(l.to_string()))).await;
+            assert!(waited.is_err(), "migrate went on while the lock was held");
+            assert_eq!(*lines.lock().unwrap(), ["migrate: waiting for the migration lock, held by another copy"]);
+            assert_eq!(table_count(&client).await, 0);
+            held.unlock().await.unwrap();
+            // The copy stopped waiting: nothing of it holds or takes the lock.
+            assert!(lock_is_free(&other).await, "a copy that stopped waiting took the lock after all");
+            migrate(&client, |_| {}).await.unwrap();
+            assert_eq!(table_count(&client).await, tables().len());
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_table_that_lacks_a_column_and_an_index_gets_them() {
+        with_database("expand", |client, _| async move {
+            migrate(&client, |_| {}).await.unwrap();
+            // As if they came with a later release.
+            client.drop_index("users", "users_email").await.unwrap();
+            client.drop_column("users", "disabled_at").await.unwrap();
+            let lines = Mutex::new(Vec::new());
+            migrate(&client, |l| lines.lock().unwrap().push(l.to_string())).await.unwrap();
+            assert_eq!(*lines.lock().unwrap(), ["migrate: column users.disabled_at added", "migrate: index users_email created on users"]);
+            let users = client.describe().await.unwrap().into_iter().find(|t| t.name == "users").unwrap();
+            let declared = tables().into_iter().find(|t| t.name == "users").unwrap();
+            assert_eq!(users.columns.iter().find(|c| c.name == "disabled_at"), declared.columns.iter().find(|c| c.name == "disabled_at"));
+            assert_eq!(users.find_index("users_email"), declared.indexes.iter().find(|i| i.name == "users_email"));
+            // Nothing is left to do.
+            let again = Mutex::new(Vec::new());
+            migrate(&client, |l| again.lock().unwrap().push(l.to_string())).await.unwrap();
+            assert!(again.lock().unwrap().is_empty());
+        })
+        .await;
+    }
+}
