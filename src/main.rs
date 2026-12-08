@@ -24,16 +24,15 @@ mod json;
 mod jwt;
 mod keys;
 mod mail;
-mod migrate;
 mod net;
 mod oauth;
 mod pages;
 mod passkeys;
 mod passwords;
-mod pgurl;
 mod registry;
 mod rekey;
 mod routes;
+mod schema;
 mod server;
 mod services;
 mod sessions;
@@ -100,14 +99,14 @@ pub fn config_from_environment() -> std::result::Result<config::Config, ConfigEr
 // Brings the database to where the server can use it: the schema, the
 // registered services this configuration can serve, and a signing key.
 async fn bring_up(app: &App) -> Result<Option<Vec<String>>> {
-    migrate::migrate(&app.pool, |line| app.log(line)).await?;
+    schema::migrate(&app.client, |line| app.log(line)).await?;
     // The registered services, checked against this configuration as the
     // file's are at load.
     let problems = registry::registered_problems(app.db(), app.config.api_key_prefix.as_deref()).await?;
     if !problems.is_empty() {
         return Ok(Some(problems));
     }
-    keys::rotate_keys(&app.pool, &app.crypt).await?;
+    keys::rotate_keys(&app.client, &app.crypt).await?;
     app.keys.refresh(true, app.db()).await?;
     registry::note_held(app).await?;
     Ok(None)
@@ -122,14 +121,14 @@ async fn serve() -> u8 {
         }
     };
     let port = config.port;
-    let (pool, mailer) = match (db::connect(&config.database_url), mail::Mailer::new(config.smtp.clone(), &config.email_from)) {
-        (Ok(pool), Ok(mailer)) => (pool, mailer),
+    let (client, mailer) = match (db::connect(&config.database_url), mail::Mailer::new(config.smtp.clone(), &config.email_from)) {
+        (Ok(client), Ok(mailer)) => (client, mailer),
         _ => {
             eprintln!("invalid configuration");
             return 1;
         }
     };
-    let app = App::new(config, pool, mailer, false);
+    let app = App::new(config, client, mailer, false);
     let router = Arc::new(routes::build_router());
 
     let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
@@ -154,8 +153,8 @@ async fn serve() -> u8 {
         }
     }));
 
-    // Migrations need the database, which may still be starting; until they
-    // have run, every request but /healthz answers 503.
+    // The schema needs the database, which may still be starting; until it
+    // is in place, every request but /healthz answers 503.
     let starting = tokio::spawn({
         let (app, mut stopped) = (app.clone(), stopped.clone());
         async move {
@@ -204,6 +203,6 @@ async fn serve() -> u8 {
         app.drain_alerts().await;
     })
     .await;
-    app.pool.close();
+    app.client.close();
     0
 }

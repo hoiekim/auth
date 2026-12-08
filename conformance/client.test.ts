@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { col, now, Query, seconds, Update } from "@hoie/database-client";
 import { createAuthClient, InvalidGrant } from "../client/auth-client";
 import { b64u, type Browser, checked, enabled, sha256, Stack } from "./harness";
 
@@ -83,12 +84,12 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     await expect(auth.refresh(login.refreshToken!)).rejects.toBeInstanceOf(InvalidGrant);
     const [changed] = (await stack.outbox("wiki")).filter((e) => e.type === "access.changed" && e.payload.role === "owner");
     expect(changed?.payload).toEqual({ sub: alice, role: "owner" });
-    const tokens: { token: string }[] = await stack.db`SELECT token FROM outbox WHERE service = 'wiki' ORDER BY id DESC LIMIT 1`;
+    const tokens = (await stack.rows(Query.table("outbox").filter(col("service").eq("wiki")).reverse().limit(1).columns(["token"]))) as { token: string }[];
     expect(await auth.readEvent(tokens[0]!.token)).toMatchObject({ type: "access.changed", sub: alice, role: "owner" });
 
     // Back to member, then sign out: the SSO session ends, the app is told,
     // and its refresh token stops.
-    await stack.db`UPDATE access SET role = 'member' WHERE user_id = ${alice} AND service = 'wiki'`;
+    await stack.db.update(Update.table("access").key([alice, "wiki"]).set("role", "member"));
     expect((await auth.refresh(login.refreshToken!)).claims.role).toBe("member");
     const out = await browser.request(await auth.logoutUrl("https://wiki.example.com/"));
     expect(out.status).toBe(302);
@@ -130,7 +131,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     const r1b = await app.refresh(login.refreshToken!);
     expect(r1b.claims.sid).toBe(login.claims.sid);
 
-    await stack.db`UPDATE refresh_tokens SET rotated_at = now() - interval '31 seconds' WHERE token_hash = ${sha256(login.refreshToken!)}`;
+    await stack.db.update(Update.table("refresh_tokens").key([sha256(login.refreshToken!)]).set("rotated_at", now().sub(seconds(31))));
     await expect(app.refresh(login.refreshToken!)).rejects.toBeInstanceOf(InvalidGrant);
     // The whole family is gone, the newest token included.
     await expect(app.refresh(r1.refreshToken!)).rejects.toBeInstanceOf(InvalidGrant);
@@ -206,7 +207,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     expect(((await (await exchange({ ...good, code: c4 }, tasksAuth)).json()) as any).error).toBe("invalid_grant");
 
     const c5 = await code();
-    await stack.db`UPDATE auth_codes SET expires_at = now() - interval '1 second' WHERE code_hash = ${sha256(c5)}`;
+    await stack.db.update(Update.table("auth_codes").key([sha256(c5)]).set("expires_at", now().sub(seconds(1))));
     expect(((await (await exchange({ ...good, code: c5 })).json()) as any).error).toBe("invalid_grant");
 
     const c6 = await code();

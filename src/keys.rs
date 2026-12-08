@@ -1,17 +1,19 @@
 //! Token signing keys (docs/DESIGN.md §9.3). A new Ed25519 key is made every
 //! 90 days, published in JWKS a day before it signs, and kept there for a day
-//! after it stops. Postgres holds them, private halves encrypted; every copy
-//! reads the same rows, and rotation runs in whichever copy takes the lock.
+//! after it stops. The database holds them, private halves encrypted; every
+//! copy reads the same rows, and rotation runs in one copy at a time: its
+//! transaction holds the database's write lock.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{json, Value};
 
+use hoie_database_client::{col, days, now, Client, Delete, Insert, Query, Timestamp, Update};
+
 use crate::crypto::{random, sha256, Encrypter};
-use crate::db::{Tx, Q};
+use crate::db::{Columns, Tx, Q};
 use crate::error::{Error, Result};
 use crate::jwt::Signer;
 use crate::util::{b64url, from_b64};
@@ -80,36 +82,40 @@ impl KeyStore {
         }
         let rows = q
             .query(
-                "SELECT kid, public_jwk, private_key_enc,
-                        sign_from = (SELECT max(sign_from) FROM signing_keys WHERE sign_from <= now()) AS signs
-                 FROM signing_keys
-                 WHERE publish_at <= now() AND (retire_at IS NULL OR retire_at > now())
-                 ORDER BY sign_from",
-                &[],
+                Query::table("signing_keys")
+                    .filter(col("publish_at").le(now()).and(col("retire_at").is_null().or(col("retire_at").gt(now()))))
+                    .order_by(col("sign_from"))
+                    .columns(["kid", "public_jwk", "private_key_enc", "sign_from"])
+                    .select("now", now()),
             )
             .await?;
+        // The key that signs: the latest of those whose time has come.
+        let mut signer: Option<(i64, String)> = None;
+        for r in &rows {
+            let (from, at) = (r.get::<Timestamp>("sign_from")?.micros(), r.get::<Timestamp>("now")?.micros());
+            if from <= at && signer.as_ref().is_none_or(|(latest, _)| from > *latest) {
+                signer = Some((from, r.text("kid")?));
+            }
+        }
         let mut state = self.state.lock().unwrap();
         // Checked before anything changes: a key already loaded isn't read again.
         for r in &rows {
-            let kid: String = r.try_get("kid")?;
-            if !state.published.iter().any(|k| k.kid == kid) && public_key_of(&r.try_get("public_jwk")?).is_none() {
+            let kid = r.text("kid")?;
+            if !state.published.iter().any(|k| k.kid == kid) && public_key_of(&r.json("public_jwk")?).is_none() {
                 return Err(Error::UnreadableKey(kid));
             }
         }
         let mut previous = std::mem::take(&mut state.published);
-        let mut signer_kid = None;
+        let signer_kid = signer.map(|(_, kid)| kid);
         for r in &rows {
-            let kid: String = r.try_get("kid")?;
-            if r.try_get::<_, Option<bool>>("signs")?.unwrap_or(false) && signer_kid.is_none() {
-                signer_kid = Some(kid.clone());
-            }
+            let kid = r.text("kid")?;
             let known = previous.iter().position(|k| k.kid == kid).map(|i| previous.swap_remove(i));
             let key = match known {
                 Some(k) => k,
                 None => {
-                    let jwk: Value = r.try_get("public_jwk")?;
+                    let jwk = r.json("public_jwk")?;
                     let public = public_key_of(&jwk).ok_or_else(|| Error::UnreadableKey(kid.clone()))?;
-                    LoadedKey { kid, jwk, public, sealed: r.try_get("private_key_enc")?, private: None }
+                    LoadedKey { kid, jwk, public, sealed: r.bytes("private_key_enc")?, private: None }
                 }
             };
             state.published.push(key);
@@ -167,50 +173,47 @@ pub fn generate_signing_key(crypt: &Encrypter) -> NewKey {
 /// Brings the keys up to date: a first key that signs at once; a successor
 /// published a day before the current key turns 90 days old; a retirement
 /// date a day after each key is superseded; and old keys removed.
-pub async fn rotate_keys(pool: &deadpool_postgres::Pool, crypt: &Encrypter) -> Result<()> {
-    let tx = Tx::begin(pool).await?;
+pub async fn rotate_keys(client: &Client, crypt: &Encrypter) -> Result<()> {
+    let tx = Tx::begin(client).await?;
     let work = async {
         let q = tx.q();
-        q.query("SELECT pg_advisory_xact_lock(hashtext('auth.keys'))", &[]).await?;
-        let state = q
-            .one(
-                "SELECT
-                   (SELECT max(sign_from) FROM signing_keys WHERE sign_from <= now()) AS current_from,
-                   (SELECT count(*)::int FROM signing_keys WHERE sign_from > now()) AS pending,
-                   (SELECT max(sign_from) <= now() - interval '89 days' FROM signing_keys WHERE sign_from <= now()) AS due",
-                &[],
-            )
-            .await?;
-        let current_from: Option<DateTime<Utc>> = state.try_get("current_from")?;
-        let pending: i32 = state.try_get("pending")?;
-        let due: bool = state.try_get::<_, Option<bool>>("due")?.unwrap_or(false);
-        let delay_days: Option<i32> = if current_from.is_none() && pending == 0 {
+        let now_at = q.now().await?.micros();
+        let froms = sign_froms(q).await?;
+        let current_from = froms.iter().map(|(_, from, _)| *from).filter(|from| *from <= now_at).max();
+        let pending = froms.iter().filter(|(_, from, _)| *from > now_at).count();
+        let due = current_from.is_some_and(|from| from <= now_at - 89 * DAY);
+        let delay_days: Option<i64> = if current_from.is_none() && pending == 0 {
             Some(0)
         } else if due && pending == 0 {
             Some(1)
         } else {
             None
         };
-        if let Some(days) = delay_days {
+        if let Some(n) = delay_days {
             let key = generate_signing_key(crypt);
-            q.execute(
-                "INSERT INTO signing_keys (kid, public_jwk, private_key_enc, publish_at, sign_from)
-                 VALUES ($1, $2::text::jsonb, $3, now(), now() + make_interval(days => $4))",
-                &[&key.kid, &key.jwk.to_string(), &key.sealed, &days],
-            )
-            .await?;
+            q.insert(Insert::into("signing_keys").set("kid", key.kid).set("public_jwk", key.jwk).set("private_key_enc", key.sealed).set("publish_at", now()).set("sign_from", now() + days(n))).await?;
         }
-        q.execute(
-            "UPDATE signing_keys k
-             SET retire_at = (SELECT min(n.sign_from) FROM signing_keys n WHERE n.sign_from > k.sign_from) + interval '1 day'
-             WHERE k.retire_at IS NULL
-               AND EXISTS (SELECT 1 FROM signing_keys n WHERE n.sign_from > k.sign_from AND n.sign_from <= now())",
-            &[],
-        )
-        .await?;
-        q.execute("DELETE FROM signing_keys WHERE retire_at < now() - interval '1 day'", &[]).await?;
+        // Each key a later one has taken over from retires a day after the
+        // first of those began to sign.
+        let froms = sign_froms(q).await?;
+        for (kid, from, retire_at) in &froms {
+            if retire_at.is_some() || !froms.iter().any(|(_, next, _)| next > from && *next <= now_at) {
+                continue;
+            }
+            let Some(successor) = froms.iter().map(|(_, next, _)| *next).filter(|next| next > from).min() else { continue };
+            q.update(Update::table("signing_keys").key([kid.as_str()]).set("retire_at", Timestamp(successor + DAY))).await?;
+        }
+        q.delete(Delete::from("signing_keys").filter(col("retire_at").lt(now() - days(1)))).await?;
         Ok(())
     }
     .await;
     tx.finish(work).await
+}
+
+const DAY: i64 = 86_400 * 1_000_000;
+
+/// Every key's kid, when it signs from and when it retires, in microseconds.
+async fn sign_froms(q: Q<'_>) -> Result<Vec<(String, i64, Option<i64>)>> {
+    let rows = q.query(Query::table("signing_keys").columns(["kid", "sign_from", "retire_at"])).await?;
+    rows.iter().map(|r| Ok((r.text("kid")?, r.get::<Timestamp>("sign_from")?.micros(), r.get::<Option<Timestamp>>("retire_at")?.map(Timestamp::micros)))).collect()
 }

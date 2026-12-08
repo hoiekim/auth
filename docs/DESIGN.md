@@ -4,7 +4,7 @@ Status: built through phase 3 (§13), with services registered on the admin page
 
 ## 1. Summary
 
-- **A service, `auth`**: this repo, published as a container image. It runs beside the apps it serves, behind a TLS-terminating proxy, on Postgres in a database of its own. It fits in 64 MB, and two copies can run side by side during a rolling deploy.
+- **A service, `auth`**: this repo, published as a container image. It runs beside the apps it serves, behind a TLS-terminating proxy, on hoie-database in a database of its own. It fits in 64 MB, and two copies can run side by side during a rolling deploy.
 - **It owns** people, their credentials (password, TOTP, passkeys, recovery codes, app passwords, API keys), their sign-in sessions, and **which services each person may use, and in what role**.
 - **The apps keep** their own data, the resources inside them (a wiki's workspaces and spaces, a tracker's projects, a mail server's mailboxes) with each person's role on each, their own groups, and their own session cookie.
 - **Authorization is split in two, as behind most identity providers.** auth decides who may use each service and with which role across it; the app decides what that role allows and who holds which role on each of its resources (§6.1).
@@ -51,7 +51,7 @@ These are the kinds of app the design serves, and what each needs from it:
 3. Modern credentials: passwords hashed with argon2id, TOTP, passkeys, recovery codes, and scoped app passwords and API keys in place of shared secrets.
 4. An app needs no network call to auth to serve a request.
 5. Interfaces small enough to read in one sitting. Where a standard exists (OIDC, RFC 7009, 7662, 8417), use it and use none of its optional parts.
-6. Deployable anywhere: one container plus Postgres, with everything deployment-specific in configuration (§2).
+6. Deployable anywhere: one container plus hoie-database, with everything deployment-specific in configuration (§2).
 
 **Non-goals**
 - Authorization inside an app: roles on a workspace or a space, the app's own groups, page permissions, share links, ownership checks, mailbox delegation. These stay in the apps, next to the data they protect (§6.1).
@@ -63,7 +63,7 @@ These are the kinds of app the design serves, and what each needs from it:
 - **64 MB and half a CPU per container**, sized so that a memory-pressure alarm at 85% of the limit stays quiet.
 - **Two copies at once during a rolling deploy**, with no shared memory. Schema changes must be expand/contract.
 - **Assume an attacker can read the database.** It holds hashes and ciphertext only (§9.3).
-- **No Redis, no queue.** Postgres is the only shared state.
+- **No Redis, no queue.** The database is the only shared state.
 - **A container image** is the unit of release.
 
 ## 4. Use cases
@@ -139,14 +139,14 @@ flowchart LR
   MAILBOX -- "introspect app passwords" --> AUTH
   AUTH -- "signed events<br/>(logout, disable, delete)" --> APPS
   AUTH -- "signed events" --> MAILBOX
-  AUTH --> PG[("Postgres<br/>db: auth")]
+  AUTH --> PG[("hoie-database<br/>db: auth")]
   APPS --> PGA[("each app's own store")]
   AUTH -- "email: sign-in links, notices" --> SMTP["any SMTP server"]
 ```
 
 - **Front channel** (browser ↔ auth): HTML pages for sign-in, sign-up (offered only for a service with `signup: "open"`), account and admin, plus the OIDC `authorize` and `logout` redirects.
 - **Back channel** (app ↔ auth): JSON over a private network where the deployment has one, or over HTTPS otherwise. The app authenticates with its client id and secret using HTTP Basic.
-- **Event channel** (auth → app): signed JWTs POSTed to each service's event URL. Auth delivers them from a Postgres outbox, retrying for 24 hours.
+- **Event channel** (auth → app): signed JWTs POSTed to each service's event URL. Auth delivers them from an outbox in its database, retrying for 24 hours.
 
 ### 5.2 What is central and what stays in the apps
 
@@ -503,7 +503,7 @@ auth.logoutUrl(postLogoutRedirect?)
 - **JSON field names are `snake_case`**, as OAuth's are.
 - **One error shape everywhere, OAuth's:** `{"error": "<code>", "error_description": "<text>"}`. Codes: `invalid_request` 400, `unauthorized` 401, `forbidden` 403, `reauth_required` 403, `not_found` 404, `method_not_allowed` 405 (with `Allow`), `conflict` 409, `rate_limited` 429 (with `Retry-After`), `invalid_grant`, `invalid_client` and `unsupported_grant_type` 400/401 per RFC 6749, `invalid_token` 401 per RFC 6750 (userinfo), `server_error` 500, `temporarily_unavailable` 503.
 - **Lists:** `{"items": […], "next": "<cursor>" | null}`. The lists that can grow long (users, invites, audit) take `?after=<cursor>&limit=` (default 50, at most 100); the others answer everything at once, with `next: null`.
-- **No NUL in a `/v1/` query parameter:** Postgres's text can't hold one, so it is `400 invalid_request`.
+- **No NUL in a `/v1/` query parameter:** it is `400 invalid_request`, as it was while the data lived in Postgres, whose text can't hold one.
 - **A request whose `Host` doesn't make a URL** (missing, or with a path, a user or a character a host can't hold) is answered `400` with no body and the connection closed, and isn't logged: its path can carry a secret.
 - **A body is framed one way:** by a `Content-Length` (repeated only with the same value), or by chunked coding alone, without trailers. Any other framing is answered `400` with no body; the one exception, a length beside chunked coding, is in §16. A method auth doesn't know (of letters and dashes) closes the connection unanswered; one with other characters is `400`.
 - **A `return_to` is a local path of printable ASCII**, as every path auth writes is; anything else leads to `/account`.
@@ -512,21 +512,21 @@ auth.logoutUrl(postLogoutRedirect?)
 
 ## 8. Data model
 
-A database and a role of auth's own. Plain SQL migrations (`src/migrations`, recorded in `schema_migrations`) run at boot under a session advisory lock, each one expand-only, so a copy still running the previous image keeps working while a rolling deploy replaces it. The lock is held on a connection of its own that never goes back to the pool, so however the migration ends (an error, a panic, a stop) the session ends and the lock with it; that session also asks Postgres for TCP keepalives and a user timeout, so a copy whose host vanished loses the lock within about a minute instead of the operating system's two hours. A copy asks for the lock once a second rather than queueing for it, logs `migrate: waiting for the migration lock, held by Postgres backend <pid>` every ten seconds while it waits, and after a minute gives up and starts over (`MigrationLockTimeout`); the CLI fails with that error instead. The tables below leave out the plain indexes for foreign keys and lookups, which are in the migrations.
+A database of auth's own on hoie-database, which no other app's password opens. The schema is declared whole in `src/schema.rs`, and brought up to it at boot under the database's named lock `auth.migrate`: a table the database lacks is created, and a column or index a table lacks is added. Nothing is ever dropped or changed, so the schema only grows, and a copy still running the previous image keeps working while a rolling deploy replaces it. Foreign keys and checks are declared with their table, so a table that exists already keeps the ones it was made with. The lock is held on a connection of its own, so however the migration ends (an error, a panic, a stop) the connection closes and the lock goes with it. A copy asks for the lock once a second rather than queueing for it, logs `migrate: waiting for the migration lock, held by another copy` every ten seconds while it waits, and after a minute gives up and starts over (`MigrationLockTimeout`); the CLI fails with that error instead. Each change is logged: `migrate: table <name> created`, `migrate: column <table>.<column> added`, `migrate: index <name> created on <table>`. The tables are below in SQL's words, with the database's types: `text`, `bytes`, `int` (64-bit), `bool`, `timestamp` (microseconds, UTC), `json`, and `text list`. They leave out the plain indexes for foreign keys and lookups, which are in `src/schema.rs`.
 
 ```sql
 CREATE TABLE users (
   id                text PRIMARY KEY,                 -- usr_…
-  username          text NOT NULL UNIQUE CHECK (username ~ '^[a-z][a-z0-9-]{1,30}[a-z0-9]$'),
+  username          text NOT NULL UNIQUE CHECK (3 to 32 characters),
   name              text NOT NULL DEFAULT '',
   email             text,                             -- recovery and notices
-  email_verified_at timestamptz,
+  email_verified_at timestamp,
   kind              text NOT NULL DEFAULT 'person' CHECK (kind IN ('person', 'bot')),
   owner_id          text REFERENCES users,            -- bots only
   password_hash     text,                             -- PHC string; NULL for bots and passkey-only users
-  disabled_at       timestamptz,
-  created_at        timestamptz NOT NULL DEFAULT now(),
-  updated_at        timestamptz NOT NULL DEFAULT now()
+  disabled_at       timestamp,
+  created_at        timestamp NOT NULL DEFAULT now(),
+  updated_at        timestamp NOT NULL DEFAULT now()
 );
 CREATE UNIQUE INDEX users_email ON users (lower(email)) WHERE email IS NOT NULL;
 
@@ -534,7 +534,7 @@ CREATE TABLE identities (                             -- platform sign-in (§12.
   provider   text NOT NULL,                           -- 'apple', …
   subject    text NOT NULL,                           -- the provider's stable user id
   user_id    text NOT NULL REFERENCES users ON DELETE CASCADE,
-  created_at timestamptz NOT NULL DEFAULT now(),
+  created_at timestamp NOT NULL DEFAULT now(),
   PRIMARY KEY (provider, subject)
 );
 
@@ -543,71 +543,71 @@ CREATE TABLE access (
   service    text NOT NULL,                           -- checked against the services (§6.2)
   role       text NOT NULL,
   granted_by text NOT NULL,                           -- usr_…, cli_<service> or 'host-cli'
-  granted_at timestamptz NOT NULL DEFAULT now(),
+  granted_at timestamp NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, service)
 );
 
 CREATE TABLE totp (
   user_id        text PRIMARY KEY REFERENCES users ON DELETE CASCADE,
-  secret_enc     bytea NOT NULL,                      -- AES-256-GCM, see §9.3
-  last_step      bigint NOT NULL DEFAULT 0,           -- blocks replay of a code
-  created_at     timestamptz NOT NULL DEFAULT now()
+  secret_enc     bytes NOT NULL,                      -- AES-256-GCM, see §9.3
+  last_step      int NOT NULL DEFAULT 0,              -- blocks replay of a code
+  created_at     timestamp NOT NULL DEFAULT now()
 );
 
 CREATE TABLE passkeys (
   id            text PRIMARY KEY,
   user_id       text NOT NULL REFERENCES users ON DELETE CASCADE,
-  credential_id bytea NOT NULL UNIQUE,
-  public_key    bytea NOT NULL,                       -- COSE
-  sign_count    bigint NOT NULL DEFAULT 0,
+  credential_id bytes NOT NULL UNIQUE,
+  public_key    bytes NOT NULL,                       -- COSE
+  sign_count    int NOT NULL DEFAULT 0,
   name          text NOT NULL,
-  created_at    timestamptz NOT NULL DEFAULT now(),
-  last_used_at  timestamptz
+  created_at    timestamp NOT NULL DEFAULT now(),
+  last_used_at  timestamp
 );
 
 CREATE TABLE recovery_codes (
   user_id   text NOT NULL REFERENCES users ON DELETE CASCADE,
-  code_hash bytea NOT NULL,                           -- SHA-256 (§9.1)
-  used_at   timestamptz,
+  code_hash bytes NOT NULL,                           -- SHA-256 (§9.1)
+  used_at   timestamp,
   PRIMARY KEY (user_id, code_hash)
 );
 
 CREATE TABLE sessions (                               -- SSO sessions at the issuer
   id           text PRIMARY KEY,                      -- ses_…, the token's sid
   user_id      text NOT NULL REFERENCES users ON DELETE CASCADE,
-  token_hash   bytea NOT NULL UNIQUE,
-  auth_time    timestamptz NOT NULL,                  -- last full sign-in (max_age, 15-min re-auth)
-  amr          text[] NOT NULL,
-  ip           inet,
+  token_hash   bytes NOT NULL UNIQUE,
+  auth_time    timestamp NOT NULL,                    -- last full sign-in (max_age, 15-min re-auth)
+  amr          text list NOT NULL,
+  ip           text,
   user_agent   text,
-  created_at   timestamptz NOT NULL DEFAULT now(),
-  last_seen_at timestamptz NOT NULL DEFAULT now(),
-  expires_at   timestamptz NOT NULL,                  -- idle
-  ends_at      timestamptz NOT NULL                   -- absolute
+  created_at   timestamp NOT NULL DEFAULT now(),
+  last_seen_at timestamp NOT NULL DEFAULT now(),
+  expires_at   timestamp NOT NULL,                    -- idle
+  ends_at      timestamp NOT NULL                     -- absolute
 );
 
 CREATE TABLE refresh_tokens (
-  token_hash  bytea PRIMARY KEY,
+  token_hash  bytes PRIMARY KEY,
   family_id   text NOT NULL,                          -- rotation family (public clients)
   session_id  text REFERENCES sessions ON DELETE CASCADE,  -- confidential clients: dies with the SSO session
   user_id     text NOT NULL REFERENCES users ON DELETE CASCADE,
   client_id   text NOT NULL,
-  created_at  timestamptz NOT NULL DEFAULT now(),
-  expires_at  timestamptz NOT NULL,
-  rotated_at  timestamptz,
-  revoked_at  timestamptz,
-  amr         text[] NOT NULL DEFAULT '{}'           -- a public client's sign-in methods, for the MFA check at refresh
+  created_at  timestamp NOT NULL DEFAULT now(),
+  expires_at  timestamp NOT NULL,
+  rotated_at  timestamp,
+  revoked_at  timestamp,
+  amr         text list NOT NULL DEFAULT []          -- a public client's sign-in methods, for the MFA check at refresh
 );
 
 CREATE TABLE auth_codes (
-  code_hash      bytea PRIMARY KEY,
+  code_hash      bytes PRIMARY KEY,
   client_id      text NOT NULL,
   session_id     text NOT NULL REFERENCES sessions ON DELETE CASCADE,
   redirect_uri   text NOT NULL,
   code_challenge text NOT NULL,
   nonce          text,
-  expires_at     timestamptz NOT NULL,
-  used_at        timestamptz
+  expires_at     timestamp NOT NULL,
+  used_at        timestamp
 );
 
 CREATE TABLE credentials (                            -- app passwords and API keys
@@ -615,112 +615,112 @@ CREATE TABLE credentials (                            -- app passwords and API k
   user_id     text NOT NULL REFERENCES users ON DELETE CASCADE,
   kind        text NOT NULL CHECK (kind IN ('app_password', 'api_key')),
   service     text NOT NULL,
-  scopes      text[] NOT NULL,
+  scopes      text list NOT NULL,
   name        text NOT NULL,
-  secret_hash bytea NOT NULL UNIQUE,
-  created_at  timestamptz NOT NULL DEFAULT now(),
-  last_used_at timestamptz,
-  expires_at  timestamptz,
-  revoked_at  timestamptz
+  secret_hash bytes NOT NULL UNIQUE,
+  created_at  timestamp NOT NULL DEFAULT now(),
+  last_used_at timestamp,
+  expires_at  timestamp,
+  revoked_at  timestamp
 );
 
 CREATE TABLE client_secrets (                         -- two may be live during a rotation
   client_id   text NOT NULL,
-  secret_hash bytea NOT NULL,
-  created_at  timestamptz NOT NULL DEFAULT now(),
-  revoked_at  timestamptz,
+  secret_hash bytes NOT NULL,
+  created_at  timestamp NOT NULL DEFAULT now(),
+  revoked_at  timestamp,
   PRIMARY KEY (client_id, secret_hash)
 );
 
 CREATE TABLE services (                               -- registered on the admin page (§6.2); the file's aren't stored
-  name                text PRIMARY KEY CHECK (name ~ '^[a-z][a-z0-9-]{0,62}$' AND name <> 'auth'),
-  roles               text[] NOT NULL,
-  mfa_roles           text[] NOT NULL,
+  name                text PRIMARY KEY CHECK (1 to 63 characters, not 'auth'),
+  roles               text list NOT NULL,
+  mfa_roles           text list NOT NULL,
   signup              text NOT NULL CHECK (signup IN ('closed', 'invite', 'open')),
   default_role        text,
-  manages_own_members boolean NOT NULL DEFAULT false,
-  api_key_scopes      text[] NOT NULL DEFAULT '{}',
-  app_password_scopes text[] NOT NULL DEFAULT '{}',
+  manages_own_members bool NOT NULL DEFAULT false,
+  api_key_scopes      text list NOT NULL DEFAULT [],
+  app_password_scopes text list NOT NULL DEFAULT [],
   events_url          text,
-  held                boolean NOT NULL DEFAULT false, -- held at the last start: taking effect after it is alerted
+  held                bool NOT NULL DEFAULT false,    -- held at the last start: taking effect after it is alerted
   created_by          text NOT NULL,                  -- usr_…
-  created_at          timestamptz NOT NULL DEFAULT now(),
-  updated_at          timestamptz NOT NULL DEFAULT now()
+  created_at          timestamp NOT NULL DEFAULT now(),
+  updated_at          timestamp NOT NULL DEFAULT now()
 );
 
 CREATE TABLE clients (                                -- a registered service's clients
   id                        text PRIMARY KEY,
   service                   text NOT NULL REFERENCES services ON DELETE CASCADE,
   type                      text NOT NULL CHECK (type IN ('confidential', 'public')),
-  redirect_uris             text[] NOT NULL,
-  post_logout_redirect_uris text[] NOT NULL DEFAULT '{}',
-  created_at                timestamptz NOT NULL DEFAULT now()
+  redirect_uris             text list NOT NULL,
+  post_logout_redirect_uris text list NOT NULL DEFAULT [],
+  created_at                timestamp NOT NULL DEFAULT now()
 );
 
 CREATE TABLE services_revision (                      -- one row, bumped by every change to the two above
-  id       boolean PRIMARY KEY DEFAULT true CHECK (id),
-  revision bigint NOT NULL DEFAULT 0
+  id       bool PRIMARY KEY DEFAULT true CHECK (id),
+  revision int NOT NULL DEFAULT 0
 );
-INSERT INTO services_revision DEFAULT VALUES;
+INSERT INTO services_revision DEFAULT VALUES;      -- by the migration, when the row isn't there
 
 CREATE TABLE invites (
   id          text PRIMARY KEY,                       -- inv_…
   email       text NOT NULL,
   service     text NOT NULL,
   role        text NOT NULL,
-  token_hash  bytea NOT NULL UNIQUE,
+  token_hash  bytes NOT NULL UNIQUE,
   invited_by  text NOT NULL,
-  expires_at  timestamptz NOT NULL,
+  expires_at  timestamp NOT NULL,
   accepted_by text REFERENCES users ON DELETE SET NULL,
-  accepted_at timestamptz
+  accepted_at timestamp
 );
 
 CREATE TABLE one_time_tokens (                        -- reset, email verification, activation
-  token_hash bytea PRIMARY KEY,
+  token_hash bytes PRIMARY KEY,
   purpose    text NOT NULL CHECK (purpose IN ('reset', 'verify_email', 'activate')),
   user_id    text NOT NULL REFERENCES users ON DELETE CASCADE,
   email      text,
-  expires_at timestamptz NOT NULL,
-  used_at    timestamptz
+  expires_at timestamp NOT NULL,
+  used_at    timestamp
 );
 
 CREATE TABLE signing_keys (
   kid             text PRIMARY KEY,
-  public_jwk      jsonb NOT NULL,
-  private_key_enc bytea NOT NULL,
-  publish_at      timestamptz NOT NULL,              -- in JWKS from here
-  sign_from       timestamptz NOT NULL,              -- publish_at + 1 day
-  retire_at       timestamptz                        -- dropped from JWKS
+  public_jwk      json NOT NULL,
+  private_key_enc bytes NOT NULL,
+  publish_at      timestamp NOT NULL,                -- in JWKS from here
+  sign_from       timestamp NOT NULL,                -- publish_at + 1 day
+  retire_at       timestamp                          -- dropped from JWKS
 );
 
 CREATE TABLE outbox (                                 -- events to apps
-  id              bigserial PRIMARY KEY,
+  id              int PRIMARY KEY AUTO_INCREMENT,
   service         text NOT NULL,
   token           text NOT NULL,                      -- the signed SET
   attempts        int NOT NULL DEFAULT 0,
-  next_attempt_at timestamptz NOT NULL DEFAULT now(),
-  delivered_at    timestamptz,
-  failed_at       timestamptz
+  next_attempt_at timestamp NOT NULL DEFAULT now(),
+  delivered_at    timestamp,
+  failed_at       timestamp
 );
 
 CREATE TABLE audit (
-  id        bigserial PRIMARY KEY,
-  at        timestamptz NOT NULL DEFAULT now(),
+  id        int PRIMARY KEY AUTO_INCREMENT,
+  at        timestamp NOT NULL DEFAULT now(),
   actor     text,                                     -- usr_…, cli_<service>, 'host-cli', NULL for anonymous
   action    text NOT NULL,                            -- 'login.ok', 'login.fail', 'access.put', 'mfa.cleared', …
   user_id   text,                                     -- the subject; no FK, so the log outlives a deleted user
-  ip        inet,
-  detail    jsonb NOT NULL DEFAULT '{}'               -- never a secret, a token or a password
+  ip        text,
+  detail    json NOT NULL DEFAULT '{}'                -- never a secret, a token or a password
 );
 
-CREATE UNLOGGED TABLE throttle (                      -- shared across every copy
+CREATE TABLE throttle (                               -- shared across every copy; kept through a restart
   key          text PRIMARY KEY,                      -- 'ip:1.2.3.4:login', 'user:usr_…:login'
-  window_start timestamptz NOT NULL,
+  window_start timestamp NOT NULL,
   hits         int NOT NULL
 );
 ```
 
-**Housekeeping.** A job that runs at start and then hourly, in one copy at a time under an advisory lock, rotates the signing keys (§9.3) and does the following:
+**Housekeeping.** A job that runs at start and then hourly, in one copy at a time under the database's named lock `auth.housekeeping`, rotates the signing keys (§9.3) and does the following:
 - drops expired codes, tokens, sessions and `throttle` rows, and refresh tokens a day after they are revoked;
 - drops invitations never accepted, 30 days after they expire;
 - drops delivered and given-up `outbox` rows after 7 days;
@@ -791,7 +791,7 @@ CREATE UNLOGGED TABLE throttle (                      -- shared across every cop
 - **Token signing:** Ed25519.
   - A new key is generated every 90 days, published in JWKS one day before it signs anything, and kept in JWKS for one day after it stops signing.
   - Apps cache JWKS for an hour and refetch on an unknown `kid`, so a rotation is invisible to them.
-  - Rotation runs in whichever copy takes the advisory lock first.
+  - Rotation runs in whichever copy takes the housekeeping lock first.
 - **Encryption at rest:** private signing keys and TOTP secrets are encrypted with AES-256-GCM.
   - The key is `AUTH_ENCRYPTION_KEY`, 32 bytes, kept in the container's environment and never in the database. It is written `v<N>:<base64>`; a bare base64 key is version 1.
   - Ciphertext starts with its key's version (`v1:`), so the key can be rotated. `AUTH_DECRYPTION_KEYS` lists other versioned keys, which only decrypt.
@@ -805,9 +805,9 @@ CREATE UNLOGGED TABLE throttle (                      -- shared across every cop
     CSRF tokens and the short-lived sealed values handed to browsers (§9.2) are derived from the key; each is accepted under any configured key, so a rotation signs nobody out.
 - **What a database leak yields:** argon2id hashes, SHA-256 hashes of high-entropy secrets, and ciphertext. Nothing in it can be used to sign in (§3).
 - **Database access:**
-  - auth's role owns only auth's database, and `CONNECT` on it is revoked from `PUBLIC`.
-  - `pg_hba.conf` limits auth's role to the network auth runs on.
-  - No app's role can connect to auth's database.
+  - auth's database has a password of its own, which only auth holds; it opens no other database, and no app's password opens it.
+  - The database server is reachable only from the network auth runs on, and is reached over TLS when that network is not the host's own.
+  - The administrator's password, which can make, drop and dump databases, is never in auth's environment.
 - **Client secrets:** 32 random bytes, SHA-256 stored, two live at once while one is rotated. A registered client's are made on the admin page, a services file client's with the CLI, which can make either (§6.2); each is shown once and put into the app's environment.
 - **Logging:** the logs never carry a password, code, token, secret, `Authorization` header or cookie. This is enforced by one request logger that prints the method, a route name, the status and the timing, and nothing else (`src/server.rs`).
 
@@ -870,7 +870,7 @@ auth cli help                      # also: user disable / enable / reset-link, c
 
 Every change the CLI makes to users, access, client secrets, encryption or imported data is audited as `host-cli` and posted to the alert webhook, if one is configured. Before any command but `help` and `migrate`, the CLI applies pending migrations and rotates a signing key that is due, as the server does at start; `migrate` only applies the migrations. Neither is audited or alerted.
 
-**Backups.** Losing auth's database locks everyone out of every integrated app. Back it up off the host it runs on, encrypted, for example with a nightly `pg_dump` encrypted with `age` to a public key. Restoring it also needs the encryption key it was taken under (`AUTH_ENCRYPTION_KEY`, or an older one after a rotation); keep those offline, separately.
+**Backups.** Losing auth's database locks everyone out of every integrated app. Back it up off the host it runs on, encrypted, for example with a nightly `database dump auth` encrypted with `age` to a public key. Restoring it also needs the encryption key it was taken under (`AUTH_ENCRYPTION_KEY`, or an older one after a rotation); keep those offline, separately.
 
 ## 10. Performance and resources
 
@@ -886,7 +886,7 @@ Every change the CLI makes to users, access, client secrets, encryption or impor
 **Resources**
 - **Memory and CPU:** designed for a 64 MB limit and half a CPU. Measured with no limit, around five rounds of 40 concurrent password sign-ins, the server's RSS was 9 MiB at rest and 31 MiB after, 22 MiB of it anonymous, mostly the one 19 MiB argon2id work area it keeps for the next hash (§9.1). A deployment that expects bursts of sign-ins should measure its peak and raise the limit if needed.
 - **Request bodies:** at most 64 KiB each, nested at most 64 levels (§9.4). A body costs more than its size while it is answered: a parsed JSON value is 72 bytes, so a 64 KiB body of small values takes up to 4.5 MiB while it is parsed and about 2 MiB after, and 16 at once would fill 64 MB. So the server answers bodies within a budget of 256 KiB at a time, counted by size: a body that would pass it waits, in order of arrival, until an earlier one has been answered. The answers are the same, only later. A handler that waits on the password hasher or the breached-password check lets go of its body first, keeping only the fields it reads, so sign-ins queued for the hasher hold up no other request.
-- **Database load** is dominated by refreshes, one per active session per 10 minutes. At 50 active sessions that is about 0.1 queries per second. The pool is 5 connections.
+- **Database load** is dominated by refreshes, one per active session per 10 minutes. At 50 active sessions that is about 0.1 queries per second. The pool is 5 connections (`?pool=` in `DATABASE_URL`, at least 2: the migration and housekeeping locks each keep one while they work through another).
 - **Services** are kept in each copy and checked against their revision once per request (§6.2): one single-row read, skipped by health checks and static files. A change reloads them in one query.
 - **The apps** gain a small client and a JWKS of a few hundred bytes. They lose their password hashing, so peak memory falls.
 
@@ -898,11 +898,11 @@ Every change the CLI makes to users, access, client secrets, encryption or impor
 - **Runtime.**
   - One container behind a TLS-terminating proxy that sets `X-Real-IP` from the connecting address. No ports published on the host.
   - 64 MB and half a CPU (§10).
-  - Two copies may run side by side during a deploy, so every piece of state lives in Postgres (§8).
+  - Two copies may run side by side during a deploy, so every piece of state lives in the database (§8).
   - A `HEALTHCHECK` on `/healthz`. SIGTERM finishes requests in flight and exits.
 - **Configuration**, all of it the deployment's own: the listen port (`PORT`, default 3000), the issuer URL (`ISSUER_URL`), an optional services file (§6.2, `SERVICES_FILE`), `DATABASE_URL`, `AUTH_ENCRYPTION_KEY` and, during a rotation, `AUTH_DECRYPTION_KEYS` (§9.3), the API key prefix (`API_KEY_PREFIX`), the trusted proxies (`TRUSTED_PROXIES`), the SMTP server for its emails (`SMTP_URL`, `EMAIL_FROM`), the audit retention (`AUDIT_RETENTION_DAYS`, default 1 year), whether people may delete their own accounts (U14; `ALLOW_ACCOUNT_DELETION`, default no), an optional alert webhook (`ALERT_WEBHOOK_URL`), and the range API the breached-password check asks (§9.1; `BREACHED_PASSWORDS_URL`, default the public one). Secrets come from the environment, never from the image or the database (§9.3). Unhandled server errors (500s, panics, background job failures, failed emails and a full mail queue) are logged and posted to `ALERT_WEBHOOK_URL` — rate-limited to once per error key per minute — by error name or SMTP command and reply code only, without secrets, recipients or message bodies.
 - **No app depends on auth to start.** Apps fetch keys lazily and keep serving signed-in users while auth is down (§9.6).
-- **Database.** Postgres 16: a database and a role of auth's own, the database owned by that role, `CONNECT` revoked from `PUBLIC`, and `pg_hba.conf` allowing the role only from the network auth runs on. No app's role can connect to it.
+- **Database.** hoie-database: a database of auth's own, whose password only auth holds, on a server reachable only from the network auth runs on, and over TLS when that network is not the host's own (`docs/DEPLOYMENT.md` §3). No app's password opens it.
 - **Break-glass CLI.** Runs inside a running container (§9.6).
 - **Backups.** Encrypted and off the host (§9.6).
 
@@ -1035,11 +1035,11 @@ Both imports are all or nothing: every line is checked first, every problem is l
 
 The service is one Rust binary: `auth` serves, `auth cli <command>` is the
 break-glass CLI (§9.6), and `auth healthcheck` is its image's health check.
-The migrations in `src/migrations` and the pages' assets in `src/assets` are
+The schema (`src/schema.rs`) and the pages' assets in `src/assets` are
 built into it.
 
 **Held to its behaviour.** `conformance/` starts the server as a process and
-reaches it only over HTTP, SMTP, the CLI and Postgres: statuses, error texts,
+reaches it only over HTTP, SMTP, the CLI and the database: statuses, error texts,
 headers, cookies, redirects, pages, rows, audit entries, events, emails,
 alerts and log lines. Every answer a test reads is also held to the server's
 header policy (`conformance/header-policy.ts`), and the fakes of the services
@@ -1047,16 +1047,13 @@ it calls (the SMTP server, apps' `events_url`, the alert webhook, the range
 API) refuse what the real ones would (`conformance/README.md`).
 
 **What deployments and apps rely on.** Some of the service's behaviour is
-not its own choice: how `DATABASE_URL` is read (`docs/DEPLOYMENT.md` §3:
-which parameters are the client's, which go to Postgres, `sslmode`, the
-`PG*` variables), which TLS certificates are accepted (OpenSSL's rules),
+not its own choice: how `DATABASE_URL` is read and its TLS checked
+(`docs/DEPLOYMENT.md` §3: hoie-database's client's reading), which TLS
+certificates the SMTP server and HTTPS endpoints may show (OpenSSL's rules),
 how JSON and CBOR text are read (JavaScript's `JSON.parse` and
 `TextDecoder`), and how lengths are counted (UTF-16 units, as JavaScript
 counts them). The server keeps those, so a deployment's configuration and
-what apps send keep their meaning.
-`tests/database_urls.json` records the reading of each `DATABASE_URL`
-case; it is edited by hand, and the server's tests check its reading
-against it. One exception is deliberate: JSON nested more than 64 levels
+what apps send keep their meaning. One exception is deliberate: JSON nested more than 64 levels
 deep is not read, in a body, a file, an import line or a token (§9.4),
 though `JSON.parse` takes any depth. A 64 KiB body nested 32,000 levels deep
 would hold 9 MiB while it was answered, and a burst of them would take the
@@ -1068,8 +1065,8 @@ are all of `Cargo.toml`'s, which change together with this list:
 | What they give | Crates |
 |---|---|
 | The async runtime and HTTP/1.1 server | tokio, hyper, hyper-util, http-body-util, bytes |
-| SQL and the pool of §10 | tokio-postgres, deadpool-postgres |
-| TLS, to Postgres, the SMTP server and HTTPS | rustls, tokio-rustls, tokio-postgres-rustls, webpki-roots (the bundled public roots), rustls-native-certs (the host's) |
+| The database's client and the pool of §10 | hoie-database-client |
+| TLS, to the database, the SMTP server and HTTPS | rustls, tokio-rustls, webpki-roots (the bundled public roots), rustls-native-certs (the host's) |
 | Outbound HTTPS | reqwest |
 | Ed25519, AES-GCM, HKDF, HMAC, SHA-1 and SHA-2 | ring |
 | Password hashes (§9.1) | argon2, bcrypt |

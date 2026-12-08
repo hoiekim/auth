@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { Insert, Query } from "@hoie/database-client";
 import { Browser, checked, enabled, freePort, Stack, type Exit, type ServerProcess, type TestUser } from "./harness";
 
 // The configuration (docs/DESIGN.md §11, docs/DEPLOYMENT.md §3): every
@@ -94,7 +95,7 @@ describe.skipIf(!enabled)("configuration", () => {
         },
         [
           'PORT must be a whole number from 1 to 65535, not "0"',
-          "DATABASE_URL must be a postgres:// or postgresql:// URL",
+          "DATABASE_URL must be a database:// URL",
           "ISSUER_URL must be an https origin with no path or trailing slash (http only for a loopback host)",
           'SERVICES_FILE "/nonexistent/services.json" can\'t be read',
           "AUTH_ENCRYPTION_KEY must be 32 bytes, base64-encoded (openssl rand -base64 32), optionally as v<N>:<base64>",
@@ -128,15 +129,38 @@ describe.skipIf(!enabled)("configuration", () => {
         await refused({ DATABASE_URL: value }, ["DATABASE_URL is required"]);
       });
 
-      test.each([`mysql://auth:${SECRET}@db.internal/auth`, `http://auth:${SECRET}@db.internal/auth`, `db.internal/auth?password=${SECRET}`, `postgres:/auth:${SECRET}@db.internal`])(
-        "%p has the wrong scheme, not echoed",
-        async (url) => {
-          await refused({ DATABASE_URL: url }, ["DATABASE_URL must be a postgres:// or postgresql:// URL"]);
-        },
-      );
+      test.each([
+        `postgres://auth:${SECRET}@db.internal/auth`,
+        `postgresql://auth:${SECRET}@db.internal/auth`,
+        `mysql://auth:${SECRET}@db.internal/auth`,
+        `http://auth:${SECRET}@db.internal/auth`,
+        `db.internal/auth?password=${SECRET}`,
+        `database:/auth:${SECRET}@db.internal`,
+        `DATABASE://auth:${SECRET}@db.internal`,
+      ])("%p has the wrong scheme, not echoed", async (url) => {
+        await refused({ DATABASE_URL: url }, ["DATABASE_URL must be a database:// URL"]);
+      });
 
-      test.each([`postgres://auth:${SECRET}@db.internal:notaport/auth`, `postgresql://auth:${SECRET}@db.internal:99999/auth`])("%p is malformed, not echoed", async (url) => {
-        await refused({ DATABASE_URL: url }, ["DATABASE_URL is not a well-formed URL"]);
+      test.each([
+        ["a port that is not a number", `database://auth:${SECRET}@db.internal:notaport`],
+        ["a port out of range", `database://auth:${SECRET}@db.internal:99999`],
+        ["no host", `database://auth:${SECRET}@`],
+        ["no password", `database://db.internal`],
+        ["a bad escape", `database://auth:${SECRET}%zz@db.internal`],
+        ["an unknown setting", `database://auth:${SECRET}@db.internal?sslmode=require`],
+        ["a setting without a value", `database://auth:${SECRET}@db.internal?tls`],
+        ["tls neither on nor off", `database://auth:${SECRET}@db.internal?tls=require`],
+        ["tls=off beside a CA", `database://auth:${SECRET}@db.internal?tls=off&tls_ca=%2Fca.pem`],
+        ["a pool of none", `database://auth:${SECRET}@db.internal?pool=0`],
+        // The administrator's URL: it names no database.
+        ["no database", `database://:${SECRET}@db.internal`],
+        ["no database, no colon", `database://${SECRET}@db.internal`],
+      ])("%s is malformed, not echoed", async (_, url) => {
+        await refused({ DATABASE_URL: url }, ["DATABASE_URL is not a well-formed database URL that names a database"]);
+      });
+
+      test("a pool of one is refused: a lock keeps a connection while the work needs another", async () => {
+        await refused({ DATABASE_URL: `database://auth:${SECRET}@db.internal?pool=1` }, ["DATABASE_URL's pool must be at least 2"]);
       });
     });
 
@@ -166,7 +190,7 @@ describe.skipIf(!enabled)("configuration", () => {
         ["a user only", `https://${SECRET}@auth.example.com`],
         ["no scheme", "auth.example.com"],
         ["another scheme", "ftp://auth.example.com"],
-        ["another variable's value", `postgres://auth:${SECRET}@db.internal:5432/auth`],
+        ["another variable's value", `database://auth:${SECRET}@db.internal:5454`],
       ])("%s is refused, not echoed", async (_, value) => {
         await refused({ ISSUER_URL: value }, [MESSAGE]);
       });
@@ -433,7 +457,7 @@ describe.skipIf(!enabled)("configuration", () => {
     test("a versioned AUTH_ENCRYPTION_KEY with the old key in AUTH_DECRYPTION_KEYS reads what version 1 wrote", async () => {
       // The stack's key is bare, so a TOTP secret it writes is under v1.
       const user = await stack.user({ username: `rot-${randomBytes(3).toString("hex")}`, totp: true });
-      const [row] = await stack.db`SELECT secret_enc FROM totp WHERE user_id = ${user.id}`;
+      const row = (await stack.row(Query.table("totp").key([user.id])))!;
       expect(Buffer.from(row.secret_enc).subarray(0, 3).toString()).toBe("v1:");
       const copy = await started({ AUTH_ENCRYPTION_KEY: `v2:${key(9)}`, AUTH_DECRYPTION_KEYS: `v1:${stack.env.AUTH_ENCRYPTION_KEY}` });
       const browser = browserOn(stack, copy);
@@ -462,11 +486,13 @@ describe.skipIf(!enabled)("configuration", () => {
     test("a registered service that declares api_key_scopes needs API_KEY_PREFIX, named in the refusal", async () => {
       const other = await Stack.start({ services: null });
       try {
-        await other.db`
-          INSERT INTO services (name, roles, mfa_roles, signup, api_key_scopes, created_by)
-          VALUES ('notes', '{reader}', '{}', 'closed', '{notes:read}', 'host-cli'),
-                 ('tasks', '{user}', '{}', 'closed', '{tasks:read}', 'host-cli'),
-                 ('wiki', '{member}', '{}', 'closed', '{}', 'host-cli')`;
+        await other.db.insert(
+          Insert.into("services")
+            .columns(["name", "roles", "mfa_roles", "signup", "api_key_scopes", "created_by"])
+            .values(["notes", ["reader"], [], "closed", ["notes:read"], "host-cli"])
+            .values(["tasks", ["user"], [], "closed", ["tasks:read"], "host-cli"])
+            .values(["wiki", ["member"], [], "closed", [], "host-cli"]),
+        );
         const exit = await other.exitOf({ API_KEY_PREFIX: undefined }, { waitMs: 20_000 });
         expectRefused(exit, [
           "API_KEY_PREFIX is required: the registered service notes declares api_key_scopes",

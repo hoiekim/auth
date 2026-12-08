@@ -69,13 +69,19 @@ pub fn load_config(env: &dyn Fn(&str) -> Option<String>, read_file: &dyn Fn(&str
     let database_url = value("DATABASE_URL");
     if database_url.is_empty() {
         problems.push("DATABASE_URL is required".into());
-    } else if !(database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")) {
-        problems.push("DATABASE_URL must be a postgres:// or postgresql:// URL".into());
-    } else if crate::pgurl::parse(&database_url, env).is_err() {
-        // Read as the pool will read it, environment included, so what it
-        // can't use is reported with the other problems instead of failing
-        // the start after them. Not echoed: it can hold a password.
-        problems.push("DATABASE_URL is not a well-formed URL".into());
+    } else if !database_url.starts_with("database://") {
+        problems.push("DATABASE_URL must be a database:// URL".into());
+    } else {
+        // Read as the client will read it, so what it can't use is reported
+        // with the other problems instead of failing the start after them.
+        // Not echoed: it carries a password.
+        match crate::db::config(&database_url) {
+            Err(_) => problems.push("DATABASE_URL is not a well-formed database URL that names a database".into()),
+            // The migration lock and housekeeping's each keep a connection
+            // while they work through another: with one, they'd wait forever.
+            Ok(config) if config.pool_size < 2 => problems.push("DATABASE_URL's pool must be at least 2".into()),
+            Ok(_) => {}
+        }
     }
 
     let issuer = parse_issuer(&value("ISSUER_URL"), &mut problems);

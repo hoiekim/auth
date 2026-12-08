@@ -1,6 +1,7 @@
 //! The OAuth 2.0 and OpenID Connect endpoints (docs/DESIGN.md §7.1–§7.3): the
 //! authorization code flow with PKCE and nothing more.
 
+use hoie_database_client::{coalesce, col, days, now, seconds, val, Insert, KeyRange, Query, Timestamp, Update};
 use serde_json::{json, Value};
 use url::Url;
 
@@ -10,7 +11,7 @@ use crate::audit::{audit, client_actor, Audit};
 use crate::clients::authenticate_client;
 use crate::credentials::introspect_secret;
 use crate::crypto::{new_id, random_token, safe_equal, sha256};
-use crate::db::Q;
+use crate::db::{texts, Columns, Q};
 use crate::error::{http, Error, HttpError, Result};
 use crate::events::emit_session_ended;
 use crate::factors::factors_of;
@@ -21,14 +22,14 @@ use crate::pages::layout::message_page;
 use crate::registry::lock_client;
 use crate::server::Ctx;
 use crate::services::{Client, Service, AUTH_SERVICE};
-use crate::sessions::{clear_session_cookie, end_family, end_session, has_mfa, load_session, lock_family, touch};
+use crate::sessions::{clear_session_cookie, end_family, end_session, has_mfa, load_session, touch, whole_seconds};
 use crate::throttle::{hit, peek};
 use crate::util::{b64url, form_encode, js_trim, now_secs, utf16_len};
 
 const ACCESS_TOKEN_SECONDS: i64 = 600;
-const CODE_SECONDS: f64 = 60.0;
-const PUBLIC_REFRESH_DAYS: i32 = 30;
-const REUSE_GRACE_SECONDS: f64 = 30.0;
+const CODE_SECONDS: i64 = 60;
+const PUBLIC_REFRESH_DAYS: i64 = 30;
+const REUSE_GRACE_SECONDS: i64 = 30;
 
 fn cached_for_an_hour() -> Vec<(String, String)> {
     vec![("Cache-Control".to_string(), "public, max-age=3600".to_string())]
@@ -189,10 +190,15 @@ pub async fn authorize(ctx: Ctx) -> Result<Response> {
         }
         let code = random_token();
         tx.q()
-            .execute(
-                "INSERT INTO auth_codes (code_hash, client_id, session_id, redirect_uri, code_challenge, nonce, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))",
-                &[&sha256(code.as_bytes()), &client.id, &session.id, &redirect_uri, &challenge, &nonce, &CODE_SECONDS],
+            .insert(
+                Insert::into("auth_codes")
+                    .set("code_hash", sha256(code.as_bytes()))
+                    .set("client_id", client.id.as_str())
+                    .set("session_id", session.id.as_str())
+                    .set("redirect_uri", redirect_uri)
+                    .set("code_challenge", challenge)
+                    .set("nonce", nonce)
+                    .set("expires_at", now() + seconds(CODE_SECONDS)),
             )
             .await?;
         Ok(Outcome::Code(code))
@@ -234,9 +240,11 @@ struct Holder {
 }
 
 async fn holder(q: Q<'_>, user_id: &str) -> Result<Option<Holder>> {
-    let row = q.first("SELECT id, username, name, email, email_verified_at IS NOT NULL AS email_verified FROM users WHERE id = $1 AND disabled_at IS NULL", &[&user_id]).await?;
+    let row = q.first(Query::table("users").key([user_id]).filter(col("disabled_at").is_null()).columns(["id", "username", "name", "email", "email_verified_at"])).await?;
     match row {
-        Some(u) => Ok(Some(Holder { user_id: u.try_get("id")?, username: u.try_get("username")?, name: u.try_get("name")?, email: u.try_get("email")?, email_verified: u.try_get("email_verified")? })),
+        Some(u) => {
+            Ok(Some(Holder { user_id: u.text("id")?, username: u.text("username")?, name: u.text("name")?, email: u.opt_text("email")?, email_verified: u.opt_time("email_verified_at")?.is_some() }))
+        }
         None => Ok(None),
     }
 }
@@ -310,36 +318,43 @@ async fn code_grant(app: &App, client: &Client, service: &Service, form: &Params
         // Marked used before anything else is checked, in one statement, so a
         // code is redeemed at most once however many requests race.
         let presented = if utf16_len(code) <= 256 { code } else { "" };
-        let row = q
-            .first(
-                "UPDATE auth_codes SET used_at = now()
-                 WHERE code_hash = $1 AND used_at IS NULL
-                 RETURNING client_id, session_id, redirect_uri, code_challenge, nonce, expires_at > now() AS live",
-                &[&sha256(presented.as_bytes())],
+        let rows = q
+            .update(
+                Update::table("auth_codes")
+                    .key([sha256(presented.as_bytes())])
+                    .filter(col("used_at").is_null())
+                    .set("used_at", now())
+                    .returning(["client_id", "session_id", "redirect_uri", "code_challenge", "nonce"])
+                    .returning_expr("live", col("expires_at").gt(now())),
             )
             .await?;
-        let Some(row) = row.filter(|r| r.try_get::<_, bool>("live").unwrap_or(false)) else { return Ok(None) };
-        let issued_uri: String = row.try_get("redirect_uri")?;
-        if row.try_get::<_, String>("client_id")? != client.id || issued_uri != redirect_uri {
+        let Some(row) = rows.first().filter(|r| r.flag("live").unwrap_or(false)) else { return Ok(None) };
+        let issued_uri = row.text("redirect_uri")?;
+        if row.text("client_id")? != client.id || issued_uri != redirect_uri {
             return Ok(None);
         }
         // A URI removed since the code was issued redeems nothing (§6.2).
         if !client.redirect_uris.contains(&issued_uri) {
             return Ok(None);
         }
-        if !safe_equal(&b64url(&sha256(verifier.as_bytes())), &row.try_get::<_, String>("code_challenge")?) {
+        if !safe_equal(&b64url(&sha256(verifier.as_bytes())), &row.text("code_challenge")?) {
             return Ok(None);
         }
         let session = q
             .first(
-                "SELECT s.id, s.user_id, s.amr, extract(epoch FROM s.auth_time)::bigint AS auth_time
-                 FROM sessions s JOIN users u ON u.id = s.user_id
-                 WHERE s.id = $1 AND s.expires_at > now() AND s.ends_at > now() AND u.disabled_at IS NULL",
-                &[&row.try_get::<_, String>("session_id")?],
+                Query::table("sessions")
+                    .alias("s")
+                    .key([row.text("session_id")?])
+                    .filter(col("s.expires_at").gt(now()).and(col("s.ends_at").gt(now())))
+                    .join(Query::table("users").alias("u").key([col("s.user_id")]).filter(col("u.disabled_at").is_null()))
+                    .select("id", col("s.id"))
+                    .select("user_id", col("s.user_id"))
+                    .select("amr", col("s.amr"))
+                    .select("auth_time", col("s.auth_time")),
             )
             .await?;
         let Some(s) = session else { return Ok(None) };
-        let (session_id, user_id, amr): (String, String, Vec<String>) = (s.try_get("id")?, s.try_get("user_id")?, s.try_get("amr")?);
+        let (session_id, user_id, amr) = (s.text("id")?, s.text("user_id")?, s.texts("amr")?);
         let Some(role) = role_of(q, &user_id, &service.name).await?.filter(|role| !mfa_missing(service, role, &amr)) else { return Ok(None) };
         let Some(user) = holder(q, &user_id).await? else { return Ok(None) };
         let refresh = format!("rt_{}", random_token());
@@ -347,22 +362,26 @@ async fn code_grant(app: &App, client: &Client, service: &Service, form: &Params
         // public client's family outlives it, and its id is the tokens' sid.
         let sid = if client.public { new_id("ses") } else { session_id.clone() };
         if client.public {
-            q.execute(
-                "INSERT INTO refresh_tokens (token_hash, family_id, session_id, user_id, client_id, expires_at, amr)
-                 VALUES ($1, $2, NULL, $3, $4, now() + make_interval(days => $5), $6)",
-                &[&sha256(refresh.as_bytes()), &sid, &user_id, &client.id, &PUBLIC_REFRESH_DAYS, &amr],
-            )
-            .await?;
+            q.insert(public_refresh_token(&refresh, &sid, &user_id, &client.id, &amr)).await?;
         } else {
-            q.execute(
-                "INSERT INTO refresh_tokens (token_hash, family_id, session_id, user_id, client_id, expires_at, amr)
-                 SELECT $1, id, id, user_id, $2, ends_at, amr FROM sessions WHERE id = $3",
-                &[&sha256(refresh.as_bytes()), &client.id, &session_id],
+            q.insert(
+                Insert::into("refresh_tokens").columns(["token_hash", "family_id", "session_id", "user_id", "client_id", "expires_at", "amr"]).from_query(
+                    Query::table("sessions")
+                        .key([session_id.as_str()])
+                        .select("token_hash", val(sha256(refresh.as_bytes())))
+                        .select("family_id", col("id"))
+                        .select("session_id", col("id"))
+                        .select("user_id", col("user_id"))
+                        .select("client_id", val(client.id.as_str()))
+                        .select("expires_at", col("ends_at"))
+                        .select("amr", col("amr")),
+                ),
             )
             .await?;
         }
         touch(q, &session_id).await?;
-        Ok(Some(CodeResult { user, role, sid, refresh, amr, auth_time: s.try_get("auth_time")?, nonce: row.try_get("nonce")? }))
+        let auth_time = whole_seconds(s.get::<Timestamp>("auth_time")?.micros());
+        Ok(Some(CodeResult { user, role, sid, refresh, amr, auth_time, nonce: row.opt_text("nonce")? }))
     }
     .await;
     let Some(result) = tx.finish(work).await? else {
@@ -402,6 +421,18 @@ async fn code_grant(app: &App, client: &Client, service: &Service, form: &Params
     ))
 }
 
+/// A public client's refresh token, in its family: no SSO session, and a
+/// lifetime of its own.
+fn public_refresh_token(token: &str, family_id: &str, user_id: &str, client_id: &str, amr: &[String]) -> Insert {
+    Insert::into("refresh_tokens")
+        .set("token_hash", sha256(token.as_bytes()))
+        .set("family_id", family_id)
+        .set("user_id", user_id)
+        .set("client_id", client_id)
+        .set("expires_at", now() + days(PUBLIC_REFRESH_DAYS))
+        .set("amr", texts(amr))
+}
+
 enum Refreshed {
     Reused,
     Tokens { user: Holder, role: String, sid: String, next: Option<String> },
@@ -417,31 +448,38 @@ async fn refresh_grant(app: &App, client: &Client, service: &Service, form: &Par
     let work = async {
         let q = tx.q();
         lock_client(q, service, client).await?;
-        let Some(found) = q.first("SELECT family_id FROM refresh_tokens WHERE token_hash = $1", &[&hash]).await? else { return Ok(None) };
-        lock_family(q, &found.try_get::<_, String>("family_id")?).await?;
+        // The transaction holds the database's write lock: no rotation or
+        // ending of the token's family can interleave with this one.
         let rt = q
             .first(
-                "SELECT r.family_id, r.session_id, r.user_id, r.client_id, r.revoked_at IS NOT NULL AS revoked,
-                        r.expires_at > now() AS live, r.rotated_at IS NOT NULL AS rotated,
-                        r.rotated_at > now() - make_interval(secs => $2) AS in_grace,
-                        r.amr, s.amr AS session_amr, (s.expires_at > now() AND s.ends_at > now()) AS session_live
-                 FROM refresh_tokens r LEFT JOIN sessions s ON s.id = r.session_id
-                 WHERE r.token_hash = $1
-                 FOR UPDATE OF r",
-                &[&hash, &REUSE_GRACE_SECONDS],
+                Query::table("refresh_tokens")
+                    .alias("r")
+                    .key([hash.clone()])
+                    .left_join(Query::table("sessions").alias("s").key([col("r.session_id")]))
+                    .select("family_id", col("r.family_id"))
+                    .select("session_id", col("r.session_id"))
+                    .select("user_id", col("r.user_id"))
+                    .select("client_id", col("r.client_id"))
+                    .select("revoked", col("r.revoked_at").is_not_null())
+                    .select("live", col("r.expires_at").gt(now()))
+                    .select("rotated", col("r.rotated_at").is_not_null())
+                    .select("in_grace", col("r.rotated_at").gt(now() - seconds(REUSE_GRACE_SECONDS)))
+                    .select("amr", col("r.amr"))
+                    .select("session_amr", col("s.amr"))
+                    .select("session_live", col("s.expires_at").gt(now()).and(col("s.ends_at").gt(now()))),
             )
             .await?;
         let Some(rt) = rt else { return Ok(None) };
-        if rt.try_get::<_, String>("client_id")? != client.id || rt.try_get::<_, bool>("revoked")? || !rt.try_get::<_, bool>("live")? {
+        if rt.text("client_id")? != client.id || rt.flag("revoked")? || !rt.flag("live")? {
             return Ok(None);
         }
-        let (family_id, user_id): (String, String) = (rt.try_get("family_id")?, rt.try_get("user_id")?);
-        let session_id: Option<String> = rt.try_get("session_id")?;
+        let (family_id, user_id) = (rt.text("family_id")?, rt.text("user_id")?);
+        let session_id = rt.opt_text("session_id")?;
         let amr: Vec<String> = if !client.public {
-            if session_id.is_none() || !rt.try_get::<_, Option<bool>>("session_live")?.unwrap_or(false) {
+            if session_id.is_none() || !rt.get::<Option<bool>>("session_live")?.unwrap_or(false) {
                 return Ok(None);
             }
-            rt.try_get::<_, Option<Vec<String>>>("session_amr")?.unwrap_or_default()
+            rt.texts("session_amr")?
         } else {
             // A token issued to a confidential client under this id is useless
             // without that client's secret, whatever the id's type is now (§6.2).
@@ -450,28 +488,24 @@ async fn refresh_grant(app: &App, client: &Client, service: &Service, form: &Par
             }
             // Rotation (OAuth 2.1 §4.3.1): a token used again past the grace
             // period means two parties hold it, so the whole family ends.
-            if rt.try_get::<_, bool>("rotated")? && !rt.try_get::<_, Option<bool>>("in_grace")?.unwrap_or(false) {
-                q.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1 AND revoked_at IS NULL", &[&family_id]).await?;
+            if rt.flag("rotated")? && !rt.get::<Option<bool>>("in_grace")?.unwrap_or(false) {
+                q.update(Update::rows(Query::table("refresh_tokens").index("refresh_tokens_family", KeyRange::eq([family_id.as_str()])).filter(col("revoked_at").is_null())).set("revoked_at", now()))
+                    .await?;
                 emit_session_ended(q, app, &family_id).await?;
                 audit(q, Audit::new(None, "refresh.reuse").user(Some(&user_id)).detail(json!({ "client": client.id }))).await?;
                 let (alerting, text) = (app.clone(), format!("auth: a reused refresh token ended a session family of {user_id} ({})", client.id));
                 tx.after(move || alerting.alert(text));
                 return Ok(Some(Refreshed::Reused));
             }
-            rt.try_get("amr")?
+            rt.texts("amr")?
         };
         let Some(role) = role_of(q, &user_id, &service.name).await?.filter(|role| !mfa_missing(service, role, &amr)) else { return Ok(None) };
         let Some(user) = holder(q, &user_id).await? else { return Ok(None) };
         let mut next = None;
         if client.public {
             let token = format!("rt_{}", random_token());
-            q.execute("UPDATE refresh_tokens SET rotated_at = COALESCE(rotated_at, now()) WHERE token_hash = $1", &[&hash]).await?;
-            q.execute(
-                "INSERT INTO refresh_tokens (token_hash, family_id, session_id, user_id, client_id, expires_at, amr)
-                 VALUES ($1, $2, NULL, $3, $4, now() + make_interval(days => $5), $6)",
-                &[&sha256(token.as_bytes()), &family_id, &user_id, &client.id, &PUBLIC_REFRESH_DAYS, &amr],
-            )
-            .await?;
+            q.update(Update::table("refresh_tokens").key([hash.clone()]).set("rotated_at", coalesce([col("rotated_at"), now()]))).await?;
+            q.insert(public_refresh_token(&token, &family_id, &user_id, &client.id, &amr)).await?;
             next = Some(token);
         } else if let Some(session_id) = &session_id {
             touch(q, session_id).await?;
@@ -510,17 +544,17 @@ pub async fn revoke(ctx: Ctx) -> Result<Response> {
     let tx = app.begin().await?;
     let work = async {
         let q = tx.q();
-        let Some(found) = q.first("SELECT family_id, user_id FROM refresh_tokens WHERE token_hash = $1 AND client_id = $2 AND revoked_at IS NULL", &[&hash, &client.id]).await? else {
+        let live = Query::table("refresh_tokens").key([hash.clone()]).filter(col("client_id").eq(client.id.as_str()).and(col("revoked_at").is_null()));
+        let Some(found) = q.first(live.clone().columns(["family_id", "user_id"])).await? else {
             return Ok(());
         };
-        let (family_id, user_id): (String, String) = (found.try_get("family_id")?, found.try_get("user_id")?);
+        let (family_id, user_id) = (found.text("family_id")?, found.text("user_id")?);
         if client.public {
             // The app is signing a device out: its service hears of it like any
             // other ended session.
             end_family(q, app, &family_id, &user_id).await?;
         } else {
-            lock_family(q, &family_id).await?;
-            q.execute("UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1 AND revoked_at IS NULL", &[&hash]).await?;
+            q.update(Update::rows(live).set("revoked_at", now())).await?;
         }
         audit(q, Audit::new(Some(&client_actor(&client.service)), "token.revoke").user(Some(&user_id)).detail(json!({ "client": client.id }))).await
     }

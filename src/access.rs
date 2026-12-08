@@ -2,13 +2,12 @@
 //! declared list. No row is no access; there is nothing else to evaluate.
 
 use chrono::{DateTime, Utc};
+use hoie_database_client::{col, now, Delete, Insert, Query, Row, PRIMARY};
 use serde_json::{json, Value};
-use tokio_postgres::Row;
 
 use crate::app::App;
 use crate::audit::{audit, Audit};
-use crate::db::Tx;
-use crate::db::Q;
+use crate::db::{Columns, Tx, Q};
 use crate::error::{bail, Result};
 use crate::events::emit;
 use crate::registry::lock_service;
@@ -24,9 +23,12 @@ pub struct AccessRow {
 
 impl AccessRow {
     pub fn from_row(r: &Row) -> Result<AccessRow> {
-        Ok(AccessRow { service: r.try_get("service")?, role: r.try_get("role")?, granted_by: r.try_get("granted_by")?, granted_at: r.try_get("granted_at")? })
+        Ok(AccessRow { service: r.text("service")?, role: r.text("role")?, granted_by: r.text("granted_by")?, granted_at: r.time("granted_at")? })
     }
 }
+
+/// The columns an [`AccessRow`] is read from.
+pub const ACCESS_COLUMNS: [&str; 4] = ["service", "role", "granted_by", "granted_at"];
 
 pub fn access_json(a: &AccessRow) -> Value {
     json!({ "service": a.service, "role": a.role, "granted_by": a.granted_by, "granted_at": iso(&a.granted_at) })
@@ -34,11 +36,16 @@ pub fn access_json(a: &AccessRow) -> Value {
 
 /// The role an enabled user holds on a service, from its row only.
 pub async fn role_of(q: Q<'_>, user_id: &str, service: &str) -> Result<Option<String>> {
-    let row = q.first("SELECT a.role FROM access a JOIN users u ON u.id = a.user_id WHERE a.user_id = $1 AND a.service = $2 AND u.disabled_at IS NULL", &[&user_id, &service]).await?;
-    match row {
-        Some(r) => Ok(Some(r.try_get("role")?)),
-        None => Ok(None),
-    }
+    let row = q
+        .first(
+            Query::table("access")
+                .alias("a")
+                .key([user_id, service])
+                .join(Query::table("users").alias("u").key([col("a.user_id")]).filter(col("u.disabled_at").is_null()))
+                .select("role", col("a.role")),
+        )
+        .await?;
+    row.map(|r| r.text("role")).transpose()
 }
 
 /// The role a sign-in to a service gets: the user's row, or on a service with
@@ -73,24 +80,27 @@ pub async fn put_access(tx: &Tx, app: &App, g: &Grant<'_>) -> Result<AccessRow> 
         bail!(400, "invalid_request", "\"{}\" is not a role of {}: use {}.", g.role, service.name, service.roles.join(", "));
     }
     let name = &g.service.name;
-    let current: Option<String> = match q.first("SELECT role FROM access WHERE user_id = $1 AND service = $2 FOR UPDATE", &[&g.user_id, name]).await? {
-        Some(r) => Some(r.try_get("role")?),
-        None => None,
-    };
-    if let Some(held) = &current {
-        if held == g.role || (g.never_lower && service.rank(held) > service.rank(g.role)) {
-            let row = q.one("SELECT service, role, granted_by, granted_at FROM access WHERE user_id = $1 AND service = $2", &[&g.user_id, name]).await?;
-            return AccessRow::from_row(&row);
+    let held = q.first(Query::table("access").key([g.user_id, name.as_str()]).columns(ACCESS_COLUMNS)).await?;
+    let current = held.as_ref().map(|r| r.text("role")).transpose()?;
+    if let (Some(row), Some(role)) = (&held, &current) {
+        if role == g.role || (g.never_lower && service.rank(role) > service.rank(g.role)) {
+            return AccessRow::from_row(row);
         }
     }
-    let row = q
-        .one(
-            "INSERT INTO access (user_id, service, role, granted_by) VALUES ($1, $2, $3, $4)
-             ON CONFLICT (user_id, service) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by, granted_at = now()
-             RETURNING service, role, granted_by, granted_at",
-            &[&g.user_id, name, &g.role, &g.actor],
+    let rows = q
+        .insert(
+            Insert::into("access")
+                .set("user_id", g.user_id)
+                .set("service", name.as_str())
+                .set("role", g.role)
+                .set("granted_by", g.actor)
+                .on_conflict_update(PRIMARY)
+                .update_excluded(["role", "granted_by"])
+                .update("granted_at", now())
+                .returning(ACCESS_COLUMNS),
         )
         .await?;
+    let row = rows.first().ok_or(crate::error::Error::Other("NoRowError"))?;
     let mut detail = json!({ "service": name, "role": g.role, "previous": current });
     if let Some(reason) = g.reason {
         detail["reason"] = json!(reason);
@@ -100,7 +110,7 @@ pub async fn put_access(tx: &Tx, app: &App, g: &Grant<'_>) -> Result<AccessRow> 
     if name == AUTH_SERVICE {
         alert_auth_access(tx, app, g.user_id, Some(g.role), g.actor);
     }
-    AccessRow::from_row(&row)
+    AccessRow::from_row(row)
 }
 
 /// Removes a row. On an open service the next sign-in would grant
@@ -111,9 +121,9 @@ pub async fn delete_access(tx: &Tx, app: &App, user_id: &str, service: &Service,
     if service.signup == Signup::Open {
         bail!(409, "conflict", "{} is open to sign-up, so a role can be changed but not removed; disable the user to keep them out.", service.name);
     }
-    let rows = q.query("DELETE FROM access WHERE user_id = $1 AND service = $2 RETURNING role", &[&user_id, &service.name]).await?;
+    let rows = q.delete(Delete::from("access").key([user_id, service.name.as_str()]).returning(["role"])).await?;
     let Some(removed) = rows.first() else { return Ok(false) };
-    let previous: String = removed.try_get("role")?;
+    let previous = removed.text("role")?;
     audit(q, Audit::new(Some(actor), "access.delete").user(Some(user_id)).ip(ip).detail(json!({ "service": service.name, "previous": previous }))).await?;
     emit(q, app, &service.name, "access.changed", json!({ "sub": user_id, "role": null })).await?;
     if service.name == AUTH_SERVICE {

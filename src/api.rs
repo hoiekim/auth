@@ -7,18 +7,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
+use hoie_database_client::{col, count, max, min, now, val, Bound, Delete, Expr, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
-use crate::access::{access_json, delete_access, put_access, role_of, AccessRow, Grant};
+use crate::access::{access_json, delete_access, put_access, role_of, AccessRow, Grant, ACCESS_COLUMNS};
 use crate::app::App;
 use crate::audit::{audit, client_actor, Audit};
 use crate::clients::{authenticate_client, retire_old_client_secrets, rotate_client_secret};
 use crate::credentials::{create_credential, credential_json, list_credentials, revoke_credential, Kind, NewCredential};
 use crate::crypto::is_id;
-use crate::db::Tx;
+use crate::db::{Columns, Tx, Q};
 use crate::emails::{activation_email, address_in_use_email, reset_email, security_notice, verify_email};
 use crate::error::{bail, http, Error, HttpError, Result};
-use crate::factors::{confirm_totp_enrolment, factors_of, new_recovery_codes, remove_totp, start_totp_enrolment};
+use crate::factors::{clear_factors, confirm_totp_enrolment, factors_of, new_recovery_codes, remove_totp, start_totp_enrolment};
 use crate::http::{json as json_response, json_with, no_content, read_json, retry_after, Extras, Request, Response};
 use crate::invites::{create_invite, invite_json, InviteRow, INVITE_COLUMNS};
 use crate::pages::signin::account_key;
@@ -30,7 +31,7 @@ use crate::services::{parse_service, service_json, Client, Service, Source, AUTH
 use crate::sessions::{clear_session_cookie, end_family, end_session, end_user_sessions, load_session, require_csrf, session_cookie, step_up, Session, REAUTH_SECONDS};
 use crate::throttle::{failure_wait, hit, record_failure};
 use crate::tokens::{email_allowed, issue_token, Purpose};
-use crate::users::{check_email, check_name, check_username, delete_user, find_user, insert_user, set_disabled, user_json, NewUser, UserRow, USER_COLUMNS};
+use crate::users::{check_email, check_name, check_username, delete_user, find_user, insert_user, set_disabled, set_password_hash, user_json, NewUser, UserRow, USER_COLUMNS};
 use crate::util::{iso, js_trim, utf16_len, utf16_prefix};
 use crate::webauthn::is_attachment;
 
@@ -133,6 +134,28 @@ fn list_of(mut rows: Vec<(String, Value)>, limit: i64) -> Value {
     json!({ "items": rows.into_iter().map(|(_, item)| item).collect::<Vec<_>>(), "next": next })
 }
 
+/// Sets one column of a user, and when the user changed.
+async fn set_user(q: Q<'_>, user_id: &str, column: &str, value: impl Into<Expr>) -> Result<()> {
+    q.update(Update::table("users").key([user_id]).set(column, value).set("updated_at", now())).await?;
+    Ok(())
+}
+
+/// Whether an account uses the address, ignoring case.
+async fn address_taken(q: Q<'_>, email: &str) -> Result<bool> {
+    q.exists(Query::table("users").index("users_email", KeyRange::eq([val(email).lower()]))).await
+}
+
+/// Rows after the cursor, in key order: every one for an empty cursor.
+fn after_cursor(prefix: &[&str], after: &str) -> KeyRange {
+    let lower = if after.is_empty() { Bound::Unbounded } else { Bound::excluded([after]) };
+    KeyRange::within(prefix.iter().copied(), lower, Bound::Unbounded)
+}
+
+/// A user's access rows, by service.
+fn access_rows(user_id: &str) -> Query {
+    Query::table("access").range(KeyRange::eq([user_id])).columns(ACCESS_COLUMNS)
+}
+
 fn like_prefix(q: &str) -> String {
     let mut out = String::with_capacity(q.len() + 1);
     for c in q.chars() {
@@ -183,13 +206,16 @@ async fn me_json(app: &App, session: &Session) -> Result<Value> {
     let pending = app
         .db()
         .first(
-            "SELECT email FROM one_time_tokens WHERE user_id = $1 AND purpose = 'verify_email' AND used_at IS NULL AND expires_at > now()
-             ORDER BY expires_at DESC LIMIT 1",
-            &[&user.id],
+            Query::table("one_time_tokens")
+                .index("one_time_tokens_user", KeyRange::eq([user.id.as_str()]))
+                .filter(col("purpose").eq("verify_email").and(col("used_at").is_null()).and(col("expires_at").gt(now())))
+                .order_by(col("expires_at").desc())
+                .limit(1)
+                .columns(["email"]),
         )
         .await?;
-    let email_pending: Option<String> = match pending {
-        Some(r) => r.try_get("email")?,
+    let email_pending = match pending {
+        Some(r) => r.opt_text("email")?,
         None => None,
     };
     Ok(merged(
@@ -231,7 +257,7 @@ pub async fn patch_me(ctx: Ctx) -> Result<Response> {
     let work = async {
         let q = tx.q();
         if let Some(name) = &name {
-            q.execute("UPDATE users SET name = $2, updated_at = now() WHERE id = $1", &[&session.user_id, name]).await?;
+            set_user(q, &session.user_id, "name", name.as_str()).await?;
             audit(q, Audit::new(Some(&session.user_id), "user.update").user(Some(&session.user_id)).ip(ctx.ip()).detail(json!({ "fields": ["name"] }))).await?;
         }
         if let Some(email) = email.as_deref().filter(|e| e.to_lowercase() != session.email.as_deref().unwrap_or("").to_lowercase()) {
@@ -240,9 +266,9 @@ pub async fn patch_me(ctx: Ctx) -> Result<Response> {
             // confirmed. A token is made either way, so the answer is the same
             // whether or not another account uses the address; that account's
             // owner gets a notice instead of the link.
-            q.execute("DELETE FROM one_time_tokens WHERE user_id = $1 AND purpose = 'verify_email'", &[&session.user_id]).await?;
+            q.delete(Delete::rows(Query::table("one_time_tokens").index("one_time_tokens_user", KeyRange::eq([session.user_id.as_str()])).filter(col("purpose").eq("verify_email")))).await?;
             let token = issue_token(q, Purpose::VerifyEmail, &session.user_id, Some(email)).await?;
-            let taken = q.first("SELECT 1 FROM users WHERE lower(email) = lower($1)", &[&email]).await?.is_some();
+            let taken = address_taken(q, email).await?;
             let message = if taken { address_in_use_email(email) } else { verify_email(&app.config.issuer, email, &token) };
             let mailing = app.clone();
             tx.after(move || mailing.mail(message));
@@ -309,7 +335,7 @@ pub async fn change_password(ctx: Ctx) -> Result<Response> {
     let tx = app.begin().await?;
     let work = async {
         let q = tx.q();
-        q.execute("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1", &[&user.id, &hash]).await?;
+        set_password_hash(q, &user.id, &hash).await?;
         end_user_sessions(q, app, &user.id, Some(&session.id)).await?;
         audit(q, Audit::new(Some(&user.id), "password.change").user(Some(&user.id)).ip(ctx.ip())).await?;
         notify(app, &tx, user.email.as_deref(), &user.username, "password changed", None);
@@ -334,7 +360,7 @@ pub async fn post_totp(ctx: Ctx) -> Result<Response> {
         if !confirm_totp_enrolment(q, app, &session.user_id, body.get("enrollment"), body.get("code")).await? {
             return Ok(None);
         }
-        let left: i32 = q.one("SELECT count(*)::int AS n FROM recovery_codes WHERE user_id = $1 AND used_at IS NULL", &[&session.user_id]).await?.try_get("n")?;
+        let left = q.one(Query::table("recovery_codes").range(KeyRange::eq([session.user_id.as_str()])).filter(col("used_at").is_null()).select("n", count())).await?.int("n")?;
         let codes = if left == 0 { Some(new_recovery_codes(q, &session.user_id).await?) } else { None };
         // The code just confirmed is a second factor: the session steps up.
         let mut amr = session.amr.clone();
@@ -418,8 +444,8 @@ pub async fn post_passkey(ctx: Ctx) -> Result<Response> {
     }
     .await;
     let Some(id) = tx.finish(work).await? else { bail!(400, "invalid_request", "The passkey couldn't be verified.") };
-    let row = app.db().one("SELECT id, name, created_at, last_used_at FROM passkeys WHERE id = $1", &[&id]).await?;
-    Ok(json_response(201, &passkey_json(&row.try_get::<_, String>("id")?, &row.try_get::<_, String>("name")?, &row.try_get("created_at")?, &row.try_get("last_used_at")?)))
+    let row = app.db().one(Query::table("passkeys").key([id.as_str()]).columns(["id", "name", "created_at", "last_used_at"])).await?;
+    Ok(json_response(201, &passkey_json(&row.text("id")?, &row.text("name")?, &row.time("created_at")?, &row.opt_time("last_used_at")?)))
 }
 
 pub async fn delete_passkey(ctx: Ctx) -> Result<Response> {
@@ -429,9 +455,9 @@ pub async fn delete_passkey(ctx: Ctx) -> Result<Response> {
     let id = ctx.param("id");
     let tx = app.begin().await?;
     let work = async {
-        let rows = tx.q().query("DELETE FROM passkeys WHERE id = $1 AND user_id = $2 RETURNING name", &[&id, &session.user_id]).await?;
+        let rows = tx.q().delete(Delete::from("passkeys").key([id]).filter(col("user_id").eq(session.user_id.as_str())).returning(["name"])).await?;
         let Some(row) = rows.first() else { bail!(404, "not_found", "No such passkey.") };
-        let name: String = row.try_get("name")?;
+        let name = row.text("name")?;
         audit(tx.q(), Audit::new(Some(&session.user_id), "passkey.remove").user(Some(&session.user_id)).ip(ctx.ip()).detail(json!({ "id": id }))).await?;
         notify(app, &tx, session.email.as_deref(), &session.username, "a passkey was removed", Some(&format!("Name: {name}")));
         Ok(())
@@ -442,47 +468,54 @@ pub async fn delete_passkey(ctx: Ctx) -> Result<Response> {
 }
 
 async fn sessions_of(app: &App, user_id: &str, current: &str) -> Result<Vec<Value>> {
-    let sso = app
-        .db()
-        .query(
-            "SELECT id, created_at, last_seen_at, host(ip) AS ip, user_agent, amr FROM sessions
-             WHERE user_id = $1 AND expires_at > now() AND ends_at > now() ORDER BY last_seen_at DESC",
-            &[&user_id],
-        )
-        .await?;
+    let sso =
+        app.db()
+            .query(
+                Query::table("sessions")
+                    .index("sessions_user", KeyRange::eq([user_id]))
+                    .filter(col("expires_at").gt(now()).and(col("ends_at").gt(now())))
+                    .order_by(col("last_seen_at").desc())
+                    .columns(["id", "created_at", "last_seen_at", "ip", "user_agent", "amr"]),
+            )
+            .await?;
     let native = app
         .db()
         .query(
-            "SELECT family_id AS id, client_id, min(created_at) AS created_at, max(created_at) AS last_seen_at FROM refresh_tokens
-             WHERE user_id = $1 AND session_id IS NULL AND revoked_at IS NULL AND expires_at > now()
-             GROUP BY family_id, client_id ORDER BY max(created_at) DESC",
-            &[&user_id],
+            Query::table("refresh_tokens")
+                .index("refresh_tokens_user", KeyRange::eq([user_id]))
+                .filter(col("session_id").is_null().and(col("revoked_at").is_null()).and(col("expires_at").gt(now())))
+                .group_by([col("family_id"), col("client_id")])
+                .select("id", col("family_id"))
+                .select("client_id", col("client_id"))
+                .select("created_at", min(col("created_at")))
+                .select("last_seen_at", max(col("created_at")))
+                .order_by(col("last_seen_at").desc()),
         )
         .await?;
     let mut out = Vec::new();
     for s in &sso {
-        let id: String = s.try_get("id")?;
+        let id = s.text("id")?;
         out.push(json!({
             "id": id,
             "current": id == current,
-            "created_at": iso(&s.try_get::<_, DateTime<Utc>>("created_at")?),
-            "last_seen_at": iso(&s.try_get::<_, DateTime<Utc>>("last_seen_at")?),
-            "ip": s.try_get::<_, Option<String>>("ip")?,
-            "user_agent": s.try_get::<_, Option<String>>("user_agent")?,
-            "amr": s.try_get::<_, Vec<String>>("amr")?,
+            "created_at": iso(&s.time("created_at")?),
+            "last_seen_at": iso(&s.time("last_seen_at")?),
+            "ip": s.opt_text("ip")?,
+            "user_agent": s.opt_text("user_agent")?,
+            "amr": s.texts("amr")?,
             "client": null,
         }));
     }
     for f in &native {
         out.push(json!({
-            "id": f.try_get::<_, String>("id")?,
+            "id": f.text("id")?,
             "current": false,
-            "created_at": iso(&f.try_get::<_, DateTime<Utc>>("created_at")?),
-            "last_seen_at": iso(&f.try_get::<_, DateTime<Utc>>("last_seen_at")?),
+            "created_at": iso(&f.time("created_at")?),
+            "last_seen_at": iso(&f.time("last_seen_at")?),
             "ip": null,
             "user_agent": null,
             "amr": null,
-            "client": f.try_get::<_, String>("client_id")?,
+            "client": f.text("client_id")?,
         }));
     }
     Ok(out)
@@ -514,7 +547,7 @@ pub async fn delete_one_session(ctx: Ctx) -> Result<Response> {
     let tx = app.begin().await?;
     let work = async {
         let q = tx.q();
-        let own = q.first("SELECT 1 FROM sessions WHERE id = $1 AND user_id = $2", &[&id, &session.user_id]).await?.is_some();
+        let own = q.exists(Query::table("sessions").key([id]).filter(col("user_id").eq(session.user_id.as_str()))).await?;
         let done = if own {
             end_session(q, app, id).await?;
             true
@@ -655,7 +688,7 @@ pub async fn revoke_api_key(ctx: Ctx) -> Result<Response> {
 pub async fn get_my_access(ctx: Ctx) -> Result<Response> {
     let app = &ctx.app;
     let session = signed_in(app, &ctx.req).await?;
-    let rows = app.db().query("SELECT service, role, granted_by, granted_at FROM access WHERE user_id = $1 ORDER BY service", &[&session.user_id]).await?;
+    let rows = app.db().query(access_rows(&session.user_id)).await?;
     let mut list = Vec::new();
     for r in &rows {
         let row = AccessRow::from_row(r)?;
@@ -680,41 +713,42 @@ pub async fn list_users(ctx: Ctx) -> Result<Response> {
     let query = ctx.req.query();
     let q = utf16_prefix(js_trim(query.get("q").unwrap_or("")), 254).to_string();
     let prefix = like_prefix(&q.to_lowercase());
-    let fetch = limit + 1;
+    let fetch = (limit + 1) as u64;
+    let named = |username: &str, name: &str| col(username).like(prefix.as_str()).or(col(name).lower().like(prefix.as_str()));
     if let Caller::Client { service, .. } = &c {
         // A service's client sees only the enabled users with a role on its
         // service, and can't list addresses: an email matches only whole (§7.5).
+        let mut users = Query::table("users").alias("u").key([col("a.user_id")]).filter(col("u.disabled_at").is_null());
+        if !q.is_empty() {
+            users = users.filter(named("u.username", "u.name").or(col("u.email").lower().eq(val(q.as_str()).lower())));
+        }
         let rows = app
             .db()
             .query(
-                "SELECT u.id, u.username, u.name, a.role FROM users u
-                 JOIN access a ON a.user_id = u.id AND a.service = $1
-                 WHERE u.disabled_at IS NULL AND u.id > $2
-                   AND ($3 = '' OR u.username LIKE $4 OR lower(u.name) LIKE $4 OR lower(u.email) = lower($3))
-                 ORDER BY u.id LIMIT $5",
-                &[&service.name, &after, &q, &prefix, &fetch],
+                Query::table("access")
+                    .alias("a")
+                    .index("access_service", after_cursor(&[service.name.as_str()], &after))
+                    .join(users)
+                    .limit(fetch)
+                    .select("id", col("u.id"))
+                    .select("username", col("u.username"))
+                    .select("name", col("u.name"))
+                    .select("role", col("a.role")),
             )
             .await?;
         let mut list = Vec::new();
         for r in &rows {
-            let id: String = r.try_get("id")?;
-            list.push((id.clone(), json!({ "id": id, "username": r.try_get::<_, String>("username")?, "name": r.try_get::<_, String>("name")?, "role": r.try_get::<_, String>("role")? })));
+            let id = r.text("id")?;
+            list.push((id.clone(), json!({ "id": id, "username": r.text("username")?, "name": r.text("name")?, "role": r.text("role")? })));
         }
         return Ok(json_response(200, &list_of(list, limit)));
     }
     require_admin(&c)?;
-    let rows = app
-        .db()
-        .query(
-            &format!(
-                "SELECT {USER_COLUMNS} FROM users
-                 WHERE id > $1
-                   AND ($2 = '' OR username LIKE $3 OR lower(name) LIKE $3 OR lower(email) LIKE $3)
-                 ORDER BY id LIMIT $4"
-            ),
-            &[&after, &q, &prefix, &fetch],
-        )
-        .await?;
+    let mut users = Query::table("users").range(after_cursor(&[], &after));
+    if !q.is_empty() {
+        users = users.filter(named("username", "name").or(col("email").lower().like(prefix.as_str())));
+    }
+    let rows = app.db().query(users.limit(fetch).columns(USER_COLUMNS)).await?;
     let mut list = Vec::new();
     for r in &rows {
         let user = UserRow::from_row(r)?;
@@ -774,7 +808,7 @@ pub async fn create_user(ctx: Ctx) -> Result<Response> {
 }
 
 async fn access_of(app: &App, user_id: &str) -> Result<Vec<Value>> {
-    let rows = app.db().query("SELECT service, role, granted_by, granted_at FROM access WHERE user_id = $1 ORDER BY service", &[&user_id]).await?;
+    let rows = app.db().query(access_rows(user_id)).await?;
     rows.iter().map(|r| Ok(access_json(&AccessRow::from_row(r)?))).collect()
 }
 
@@ -822,18 +856,18 @@ pub async fn patch_user(ctx: Ctx) -> Result<Response> {
         let q = tx.q();
         let mut fields: Vec<&str> = Vec::new();
         if let Some(name) = &name {
-            q.execute("UPDATE users SET name = $2, updated_at = now() WHERE id = $1", &[&user.id, name]).await?;
+            set_user(q, &user.id, "name", name.as_str()).await?;
             fields.push("name");
         }
         if let Some(email) = email.as_deref().filter(|e| e.to_lowercase() != user.email.as_deref().unwrap_or("").to_lowercase()) {
-            match q.execute("UPDATE users SET email = $2, email_verified_at = NULL, updated_at = now() WHERE id = $1", &[&user.id, &email]).await {
+            match q.update(Update::table("users").key([user.id.as_str()]).set("email", email).set("email_verified_at", hoie_database_client::Value::Null).set("updated_at", now())).await {
                 Ok(_) => {}
                 Err(e) if e.is_unique_violation(None) => bail!(409, "conflict", "Another account uses that email address."),
                 Err(e) => return Err(e),
             }
             // Links sent to the old address stop working; an account not yet
             // activated gets a new activation link at the new one.
-            q.execute("DELETE FROM one_time_tokens WHERE user_id = $1", &[&user.id]).await?;
+            q.delete(Delete::rows(Query::table("one_time_tokens").index("one_time_tokens_user", KeyRange::eq([user.id.as_str()])))).await?;
             if user.password_hash.is_none() {
                 let token = issue_token(q, Purpose::Activate, &user.id, Some(email)).await?;
                 let (mailing, message) = (app.clone(), activation_email(&app.config.issuer, email, &user.username, &token));
@@ -843,7 +877,7 @@ pub async fn patch_user(ctx: Ctx) -> Result<Response> {
             fields.push("email");
         }
         if let Some(owner_id) = &owner_id {
-            q.execute("UPDATE users SET owner_id = $2, updated_at = now() WHERE id = $1", &[&user.id, owner_id]).await?;
+            set_user(q, &user.id, "owner_id", owner_id.as_str()).await?;
             fields.push("owner_id");
         }
         if !fields.is_empty() {
@@ -927,9 +961,14 @@ pub async fn get_user_access(ctx: Ctx) -> Result<Response> {
             let rows = app
                 .db()
                 .query(
-                    "SELECT a.service, a.role, a.granted_by, a.granted_at FROM access a JOIN users u ON u.id = a.user_id
-                     WHERE a.user_id = $1 AND a.service = $2 AND u.disabled_at IS NULL",
-                    &[&user.id, &service.name],
+                    Query::table("access")
+                        .alias("a")
+                        .key([user.id.as_str(), service.name.as_str()])
+                        .join(Query::table("users").alias("u").key([col("a.user_id")]).filter(col("u.disabled_at").is_null()))
+                        .select("service", col("a.service"))
+                        .select("role", col("a.role"))
+                        .select("granted_by", col("a.granted_by"))
+                        .select("granted_at", col("a.granted_at")),
                 )
                 .await?;
             rows.iter().map(|r| Ok(access_json(&AccessRow::from_row(r)?))).collect::<Result<Vec<_>>>()?
@@ -982,9 +1021,7 @@ pub async fn reset_user(ctx: Ctx) -> Result<Response> {
     let work = async {
         let q = tx.q();
         if clear_mfa {
-            q.execute("DELETE FROM totp WHERE user_id = $1", &[&user.id]).await?;
-            q.execute("DELETE FROM passkeys WHERE user_id = $1", &[&user.id]).await?;
-            q.execute("DELETE FROM recovery_codes WHERE user_id = $1", &[&user.id]).await?;
+            clear_factors(q, &user.id).await?;
             end_user_sessions(q, app, &user.id, None).await?;
             audit(q, Audit::new(Some(&session.user_id), "mfa.cleared").user(Some(&user.id)).ip(ctx.ip())).await?;
             notify(app, &tx, user.email.as_deref(), &user.username, "two-factor authentication was cleared by an administrator", None);
@@ -1052,7 +1089,9 @@ pub async fn list_invites(ctx: Ctx) -> Result<Response> {
     let own = invites_of(&c)?;
     let query = ctx.req.query();
     let service = if matches!(c, Caller::Client { .. }) { own } else { query.get("service").unwrap_or("").to_string() };
-    let rows = app.db().query(&format!("SELECT {INVITE_COLUMNS} FROM invites WHERE ($1 = '' OR service = $1) AND id > $2 ORDER BY id LIMIT $3"), &[&service, &after, &(limit + 1)]).await?;
+    let invites =
+        if service.is_empty() { Query::table("invites").range(after_cursor(&[], &after)) } else { Query::table("invites").index("invites_service", after_cursor(&[service.as_str()], &after)) };
+    let rows = app.db().query(invites.limit((limit + 1) as u64).columns(INVITE_COLUMNS)).await?;
     let mut list = Vec::new();
     for r in &rows {
         let invite = InviteRow::from_row(r)?;
@@ -1065,9 +1104,19 @@ pub async fn get_invite(ctx: Ctx) -> Result<Response> {
     let app = &ctx.app;
     let c = caller(app, &ctx.req, true).await?;
     let service = invites_of(&c)?;
-    let row = app.db().first(&format!("SELECT {INVITE_COLUMNS} FROM invites WHERE id = $1 AND ($2 = '' OR service = $2)"), &[&ctx.param("id"), &service]).await?;
+    let row = app.db().first(invite_of(ctx.param("id"), &service).columns(INVITE_COLUMNS)).await?;
     let Some(row) = row else { bail!(404, "not_found", "No such invitation.") };
     Ok(json_response(200, &invite_json(&InviteRow::from_row(&row)?)))
+}
+
+/// The invitation, if it is of `service`, or of any service when that is empty.
+fn invite_of(id: &str, service: &str) -> Query {
+    let invite = Query::table("invites").key([id]);
+    if service.is_empty() {
+        invite
+    } else {
+        invite.filter(col("service").eq(service))
+    }
 }
 
 pub async fn delete_invite(ctx: Ctx) -> Result<Response> {
@@ -1077,9 +1126,9 @@ pub async fn delete_invite(ctx: Ctx) -> Result<Response> {
     let (id, actor) = (ctx.param("id"), actor_of(&c));
     let tx = app.begin().await?;
     let work = async {
-        let rows = tx.q().query("DELETE FROM invites WHERE id = $1 AND ($2 = '' OR service = $2) RETURNING service", &[&id, &service]).await?;
+        let rows = tx.q().delete(Delete::rows(invite_of(id, &service)).returning(["service"])).await?;
         let Some(row) = rows.first() else { return Ok(false) };
-        let of: String = row.try_get("service")?;
+        let of = row.text("service")?;
         audit(tx.q(), Audit::new(Some(&actor), "invite.delete").ip(ctx.ip()).detail(json!({ "id": id, "service": of }))).await?;
         admin_alert(app, &tx, &c, format!("withdrew an invitation to {of}"));
         Ok(true)
@@ -1095,10 +1144,10 @@ pub async fn delete_invite(ctx: Ctx) -> Result<Response> {
 
 // The live secrets of every confidential client, newest first, by client id.
 async fn live_secrets(app: &App) -> Result<HashMap<String, Vec<DateTime<Utc>>>> {
-    let rows = app.db().query("SELECT client_id, created_at FROM client_secrets WHERE revoked_at IS NULL ORDER BY created_at DESC", &[]).await?;
+    let rows = app.db().query(Query::table("client_secrets").filter(col("revoked_at").is_null()).order_by(col("created_at").desc()).columns(["client_id", "created_at"])).await?;
     let mut out: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
     for r in &rows {
-        out.entry(r.try_get("client_id")?).or_default().push(r.try_get("created_at")?);
+        out.entry(r.text("client_id")?).or_default().push(r.time("created_at")?);
     }
     Ok(out)
 }
@@ -1309,28 +1358,29 @@ pub async fn list_audit(ctx: Ctx) -> Result<Response> {
     };
     let query = ctx.req.query();
     let user = query.get("user").unwrap_or("");
-    let rows = app
-        .db()
-        .query(
-            "SELECT id, at, actor, action, user_id, host(ip) AS ip, detail FROM audit
-             WHERE ($1 = '' OR user_id = $1) AND ($2::bigint IS NULL OR id < $2)
-             ORDER BY id DESC LIMIT $3",
-            &[&user, &before, &(limit + 1)],
-        )
-        .await?;
+    let upper = match before {
+        Some(id) => Bound::excluded([id]),
+        None => Bound::Unbounded,
+    };
+    let entries = if user.is_empty() {
+        Query::table("audit").range(KeyRange::new(Bound::Unbounded, upper))
+    } else {
+        Query::table("audit").index("audit_user", KeyRange::within([user], Bound::Unbounded, upper))
+    };
+    let rows = app.db().query(entries.reverse().limit((limit + 1) as u64).columns(["id", "at", "actor", "action", "user_id", "ip", "detail"])).await?;
     let mut list = Vec::new();
     for r in &rows {
-        let id = r.try_get::<_, i64>("id")?.to_string();
+        let id = r.int("id")?.to_string();
         list.push((
             id.clone(),
             json!({
                 "id": id,
-                "at": iso(&r.try_get::<_, DateTime<Utc>>("at")?),
-                "actor": r.try_get::<_, Option<String>>("actor")?,
-                "action": r.try_get::<_, String>("action")?,
-                "user_id": r.try_get::<_, Option<String>>("user_id")?,
-                "ip": r.try_get::<_, Option<String>>("ip")?,
-                "detail": r.try_get::<_, Value>("detail")?,
+                "at": iso(&r.time("at")?),
+                "actor": r.opt_text("actor")?,
+                "action": r.text("action")?,
+                "user_id": r.opt_text("user_id")?,
+                "ip": r.opt_text("ip")?,
+                "detail": r.json("detail")?,
             }),
         ));
     }

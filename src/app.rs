@@ -1,4 +1,4 @@
-//! Everything a handler needs, built once at start: configuration, the pool,
+//! Everything a handler needs, built once at start: configuration, the database,
 //! keys, the mail queue and the alert webhook. A request works on an `App`
 //! of its own, whose services stay the same from its start to its end.
 
@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use deadpool_postgres::Pool;
+use hoie_database_client::Client;
 use serde_json::json;
 use tokio::sync::Semaphore;
 
@@ -24,7 +24,7 @@ use crate::services::Services;
 
 pub struct Shared {
     pub config: Config,
-    pub pool: Pool,
+    pub client: Client,
     pub crypt: Encrypter,
     pub keys: KeyStore,
     pub registry: ServiceRegistry,
@@ -91,7 +91,7 @@ pub fn log_line(to_stderr: bool, line: &str) {
 
 impl App {
     /// `log_to_stderr`: the CLI keeps its standard output for what it prints.
-    pub fn new(config: Config, pool: Pool, mailer: Mailer, log_to_stderr: bool) -> App {
+    pub fn new(config: Config, client: Client, mailer: Mailer, log_to_stderr: bool) -> App {
         let services = config.services.clone();
         let file = services.all().iter().filter(|s| s.source == crate::services::Source::File).map(|s| (**s).clone()).collect();
         let crypt = Encrypter::new(config.encryption_key.clone(), config.decryption_keys.clone());
@@ -102,14 +102,14 @@ impl App {
             hasher: Hasher::new(),
             http: http_client(),
             mailer,
-            pinger: Pinger::new(pool.clone(), Duration::from_millis(2000)),
+            pinger: Pinger::new(client.clone(), Duration::from_millis(2000)),
             ready: AtomicBool::new(false),
             mail_slots: Arc::new(Semaphore::new(2)),
             mails_in_flight: Arc::new(AtomicUsize::new(0)),
             alerts_in_flight: Arc::new(AtomicUsize::new(0)),
             error_alerts: Mutex::new(HashMap::new()),
             log_to_stderr,
-            pool,
+            client,
             config,
         };
         App { shared: Arc::new(shared), services }
@@ -117,15 +117,15 @@ impl App {
 
     /// A copy of the app with the services as they are now (registry.rs).
     pub async fn prepare(&self) -> Result<App> {
-        Ok(App { shared: self.shared.clone(), services: self.shared.registry.current(&self.shared.pool).await? })
+        Ok(App { shared: self.shared.clone(), services: self.shared.registry.current(&self.shared.client).await? })
     }
 
     pub fn db(&self) -> Q<'_> {
-        Q::Pool(&self.shared.pool)
+        Q::Pool(&self.shared.client)
     }
 
     pub async fn begin(&self) -> Result<Tx> {
-        Tx::begin(&self.shared.pool).await
+        Tx::begin(&self.shared.client).await
     }
 
     pub fn log(&self, line: &str) {

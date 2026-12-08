@@ -2,19 +2,20 @@
 //! random bytes and only their SHA-256 is stored. A session lasts 7 days idle
 //! and 30 days absolute; its token is replaced at every sign-in and step-up.
 
+use hoie_database_client::{col, days, least, minutes, now, Delete, Insert, KeyRange, Query, Update};
 use serde_json::json;
 
 use crate::app::App;
 use crate::crypto::{is_token, new_id, random_token, sha256};
-use crate::db::Q;
+use crate::db::{texts, Columns, Q};
 use crate::error::{http, Result};
 use crate::events::{emit, emit_session_ended, services_of_clients};
 use crate::http::{clear_cookie, from_issuer, host_cookie, set_cookie, Request};
 use crate::util::utf16_prefix;
 
 pub const COOKIE: &str = "auth";
-const IDLE_DAYS: i32 = 7;
-const ABSOLUTE_DAYS: i32 = 30;
+const IDLE_DAYS: i64 = 7;
+const ABSOLUTE_DAYS: i64 = 30;
 /// Changing a credential needs a full sign-in this recent (§7.5).
 pub const REAUTH_SECONDS: i64 = 15 * 60;
 
@@ -46,42 +47,52 @@ pub async fn load_session(app: &App, req: &Request) -> Result<Option<Session>> {
     let row = app
         .db()
         .first(
-            "SELECT s.id, s.user_id, s.amr,
-                    extract(epoch FROM now() - s.auth_time)::int AS auth_age,
-                    s.last_seen_at < now() - interval '1 minute' AS stale,
-                    u.username, u.name, u.email
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = $1 AND s.expires_at > now() AND s.ends_at > now()
-               AND u.disabled_at IS NULL AND u.kind = 'person'",
-            &[&sha256(token.as_bytes())],
+            Query::table("sessions")
+                .alias("s")
+                .index("sessions_token_hash_key", KeyRange::eq([sha256(token.as_bytes())]))
+                .filter(col("s.expires_at").gt(now()).and(col("s.ends_at").gt(now())))
+                .join(Query::table("users").alias("u").key([col("s.user_id")]).filter(col("u.disabled_at").is_null().and(col("u.kind").eq("person"))))
+                .select("id", col("s.id"))
+                .select("user_id", col("s.user_id"))
+                .select("amr", col("s.amr"))
+                .select("auth_age", now() - col("s.auth_time"))
+                .select("stale", col("s.last_seen_at").lt(now() - minutes(1)))
+                .select("username", col("u.username"))
+                .select("name", col("u.name"))
+                .select("email", col("u.email")),
         )
         .await?;
     let Some(row) = row else { return Ok(None) };
-    let id: String = row.try_get("id")?;
-    if row.try_get::<_, bool>("stale")? {
+    let id = row.text("id")?;
+    if row.flag("stale")? {
         touch(app.db(), &id).await?;
     }
     Ok(Some(Session {
         id,
         token,
-        user_id: row.try_get("user_id")?,
-        username: row.try_get("username")?,
-        name: row.try_get("name")?,
-        email: row.try_get("email")?,
-        amr: row.try_get("amr")?,
-        auth_age: i64::from(row.try_get::<_, i32>("auth_age")?),
+        user_id: row.text("user_id")?,
+        username: row.text("username")?,
+        name: row.text("name")?,
+        email: row.opt_text("email")?,
+        amr: row.texts("amr")?,
+        auth_age: whole_seconds(row.int("auth_age")?),
     }))
+}
+
+/// Microseconds as whole seconds, to the nearest.
+pub fn whole_seconds(micros: i64) -> i64 {
+    (micros + 500_000).div_euclid(1_000_000)
 }
 
 /// Use at auth or by an app's refresh keeps the session alive, up to its
 /// absolute end.
 pub async fn touch(q: Q<'_>, session_id: &str) -> Result<()> {
-    q.execute("UPDATE sessions SET last_seen_at = now(), expires_at = LEAST(now() + make_interval(days => $2), ends_at) WHERE id = $1", &[&session_id, &IDLE_DAYS]).await?;
+    q.update(Update::table("sessions").key([session_id]).set("last_seen_at", now()).set("expires_at", least([now() + days(IDLE_DAYS), col("ends_at")]))).await?;
     Ok(())
 }
 
 pub fn session_cookie(token: &str) -> String {
-    set_cookie(COOKIE, token, Some(i64::from(ABSOLUTE_DAYS) * 24 * 60 * 60), "Lax")
+    set_cookie(COOKIE, token, Some(ABSOLUTE_DAYS * 24 * 60 * 60), "Lax")
 }
 
 pub fn clear_session_cookie() -> String {
@@ -96,19 +107,23 @@ pub async fn sign_in_session(q: Q<'_>, app: &App, user_id: &str, amr: &[String],
     let token = random_token();
     let hash = sha256(token.as_bytes());
     let ua = user_agent.map(|u| utf16_prefix(u, 512));
-    let amr = amr.to_vec();
     match previous {
         Some((previous_id, previous_user)) if previous_user == user_id => {
-            let rows = q
-                .query(
-                    "UPDATE sessions SET token_hash = $2, auth_time = now(), amr = $3,
-                       ip = $4::text::inet, user_agent = $5, last_seen_at = now(),
-                       expires_at = now() + make_interval(days => $6), ends_at = now() + make_interval(days => $7)
-                     WHERE id = $1 RETURNING id",
-                    &[&previous_id, &hash, &amr, &ip, &ua, &IDLE_DAYS, &ABSOLUTE_DAYS],
+            let renewed = q
+                .update(
+                    Update::table("sessions")
+                        .key([previous_id])
+                        .set("token_hash", hash.clone())
+                        .set("auth_time", now())
+                        .set("amr", texts(amr))
+                        .set("ip", ip)
+                        .set("user_agent", ua)
+                        .set("last_seen_at", now())
+                        .set("expires_at", now() + days(IDLE_DAYS))
+                        .set("ends_at", now() + days(ABSOLUTE_DAYS)),
                 )
                 .await?;
-            if rows.len() == 1 {
+            if renewed.affected() == 1 {
                 return Ok((previous_id.to_string(), token));
             }
         }
@@ -116,10 +131,17 @@ pub async fn sign_in_session(q: Q<'_>, app: &App, user_id: &str, amr: &[String],
         None => {}
     }
     let id = new_id("ses");
-    q.execute(
-        "INSERT INTO sessions (id, user_id, token_hash, auth_time, amr, ip, user_agent, expires_at, ends_at)
-         VALUES ($1, $2, $3, now(), $4, $5::text::inet, $6, now() + make_interval(days => $7), now() + make_interval(days => $8))",
-        &[&id, &user_id, &hash, &amr, &ip, &ua, &IDLE_DAYS, &ABSOLUTE_DAYS],
+    q.insert(
+        Insert::into("sessions")
+            .set("id", id.as_str())
+            .set("user_id", user_id)
+            .set("token_hash", hash)
+            .set("auth_time", now())
+            .set("amr", texts(amr))
+            .set("ip", ip)
+            .set("user_agent", ua)
+            .set("expires_at", now() + days(IDLE_DAYS))
+            .set("ends_at", now() + days(ABSOLUTE_DAYS)),
     )
     .await?;
     Ok((id, token))
@@ -129,7 +151,7 @@ pub async fn sign_in_session(q: Q<'_>, app: &App, user_id: &str, amr: &[String],
 /// same sign-in time.
 pub async fn step_up(q: Q<'_>, session_id: &str, amr: &[String]) -> Result<String> {
     let token = random_token();
-    q.execute("UPDATE sessions SET token_hash = $2, amr = $3 WHERE id = $1", &[&session_id, &sha256(token.as_bytes()), &amr.to_vec()]).await?;
+    q.update(Update::table("sessions").key([session_id]).set("token_hash", sha256(token.as_bytes())).set("amr", texts(amr))).await?;
     Ok(token)
 }
 
@@ -137,33 +159,29 @@ pub async fn step_up(q: Q<'_>, session_id: &str, amr: &[String]) -> Result<Strin
 /// clients that used it; each app that holds tokens under it is told.
 pub async fn end_session(q: Q<'_>, app: &App, session_id: &str) -> Result<()> {
     emit_session_ended(q, app, session_id).await?;
-    q.execute("DELETE FROM sessions WHERE id = $1", &[&session_id]).await?;
-    Ok(())
-}
-
-/// Serializes everything that ends or extends a refresh-token family, taken
-/// before any of its rows is locked: otherwise a rotation in flight could
-/// insert a token an ending UPDATE never sees.
-pub async fn lock_family(q: Q<'_>, family_id: &str) -> Result<()> {
-    q.query("SELECT pg_advisory_xact_lock(hashtext($1))", &[&format!("family:{family_id}")]).await?;
+    q.delete(Delete::from("sessions").key([session_id])).await?;
     Ok(())
 }
 
 /// Ends a public client's refresh-token family, which outlives the SSO session
-/// it started from; its id is the `sid` of the tokens it issued.
+/// it started from; its id is the `sid` of the tokens it issued. A rotation
+/// and an ending never interleave: each runs in a transaction, and those
+/// take turns.
 pub async fn end_family(q: Q<'_>, app: &App, family_id: &str, user_id: &str) -> Result<bool> {
-    lock_family(q, family_id).await?;
     let rows = q
-        .query(
-            "UPDATE refresh_tokens SET revoked_at = now()
-             WHERE family_id = $1 AND user_id = $2 AND session_id IS NULL AND revoked_at IS NULL
-             RETURNING client_id",
-            &[&family_id, &user_id],
+        .update(
+            Update::rows(
+                Query::table("refresh_tokens")
+                    .index("refresh_tokens_family", KeyRange::eq([family_id]))
+                    .filter(col("user_id").eq(user_id).and(col("session_id").is_null()).and(col("revoked_at").is_null())),
+            )
+            .set("revoked_at", now())
+            .returning(["client_id"]),
         )
         .await?;
     let mut ids = Vec::new();
-    for r in &rows {
-        ids.push(r.try_get::<_, String>("client_id")?);
+    for r in rows.iter() {
+        ids.push(r.text("client_id")?);
     }
     for service in services_of_clients(app, ids.into_iter()) {
         emit(q, app, &service, "session.ended", json!({ "sid": family_id })).await?;
@@ -174,15 +192,19 @@ pub async fn end_family(q: Q<'_>, app: &App, family_id: &str, user_id: &str) -> 
 /// Signs a user out everywhere: every SSO session and every public client's
 /// family, except the one session named.
 pub async fn end_user_sessions(q: Q<'_>, app: &App, user_id: &str, except: Option<&str>) -> Result<()> {
-    for s in &q.query("SELECT id FROM sessions WHERE user_id = $1", &[&user_id]).await? {
-        let id: String = s.try_get("id")?;
+    for s in &q.query(Query::table("sessions").index("sessions_user", KeyRange::eq([user_id])).columns(["id"])).await? {
+        let id = s.text("id")?;
         if Some(id.as_str()) != except {
             end_session(q, app, &id).await?;
         }
     }
-    let families = q.query("SELECT DISTINCT family_id FROM refresh_tokens WHERE user_id = $1 AND session_id IS NULL AND revoked_at IS NULL", &[&user_id]).await?;
+    let families = q
+        .query(
+            Query::table("refresh_tokens").index("refresh_tokens_user", KeyRange::eq([user_id])).filter(col("session_id").is_null().and(col("revoked_at").is_null())).columns(["family_id"]).distinct(),
+        )
+        .await?;
     for f in &families {
-        end_family(q, app, &f.try_get::<_, String>("family_id")?, user_id).await?;
+        end_family(q, app, &f.text("family_id")?, user_id).await?;
     }
     Ok(())
 }
