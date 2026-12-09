@@ -285,22 +285,66 @@ what `AUTH_ENCRYPTION_KEY` encrypts: back it up encrypted, off the host.
 ### Moving from Postgres
 
 Images before the first on hoie-database kept the same data in Postgres.
-The move copies it once, with every copy of the server stopped: two copies
-on two databases would each miss what the other wrote.
+`scripts/migrate-from-postgres.ts` from this repository (Bun, after
+`bun install`) copies it, `SOURCE_POSTGRES_URL` the old `DATABASE_URL` and
+`TARGET_DATABASE_URL` the new one:
 
-1. Make the database (above) and stop every copy of the server.
+```sh
+export SOURCE_POSTGRES_URL='postgres://auth:<password>@<host>:5432/auth'
+export TARGET_DATABASE_URL='database://auth:<password>@<host>:5454'
+```
+
+It copies in two phases, so the server is down only for the second: every
+table while the server still serves on Postgres, then, with every copy
+stopped, the rows written since. No copy runs on hoie-database before the
+second phase is done: two copies on two databases would each miss what the
+other wrote.
+
+1. Make the database (above).
 2. Create the schema with the new image's CLI, on the new `DATABASE_URL`
    and the rest of the deployment's environment: `auth cli migrate`. Not the
    server: it would make a signing key of its own.
-3. Copy the data with `scripts/migrate-from-postgres.ts` from this
-   repository (Bun, after `bun install`), `SOURCE_POSTGRES_URL` the old
-   `DATABASE_URL` and `TARGET_DATABASE_URL` the new one. It reads Postgres
-   in one read-only transaction, writes every table, then checks every
-   table holds the same rows on both sides, and exits 0 only if each does.
-   A run that stopped part way can be run again.
-4. Start the new image on the new `DATABASE_URL`. Sessions, refresh tokens,
+3. With the server still serving on Postgres, copy every table:
+
+   ```sh
+   bun scripts/migrate-from-postgres.ts live cutover.state
+   ```
+
+   It first checks that Postgres has each foreign key hoie-database has, and
+   refuses, writing nothing, if it lacks one. It reads Postgres in one
+   read-only snapshot, writes every table, checks every table holds the same
+   rows on both sides, and only then writes `cutover.state`: each row's key
+   and the Postgres transaction that last wrote it.
+4. Stop every copy of the server.
+5. Copy what changed since step 3, and check it:
+
+   ```sh
+   bun scripts/migrate-from-postgres.ts sync cutover.state
+   ```
+
+   It writes the rows Postgres added or changed, deletes the ones it
+   removed, then checks that every table holds the rows Postgres does and
+   that each row it wrote reads back the same. Its time grows with what
+   changed, so step 4 follows step 3 closely. Changes that wait on each
+   other, such as two accounts that swapped usernames, fail it, each row
+   named.
+6. Start the new image on the new `DATABASE_URL`. Sessions, refresh tokens,
    passkeys, keys and secrets carry over, so nobody is signed out and apps
    see the same signing keys.
+
+Each run exits 0 only when every table checks the same; 1 when one doesn't,
+or the sync couldn't apply a change; 2 when it couldn't start: its settings,
+a `cutover.state` that is missing or from another schema, or a Postgres
+whose tables don't match. After anything but 0, start the server on Postgres
+again if it was stopped, drop the `auth` database, and start over from
+step 1. `cutover.state` holds keys of rows, among them hashes of tokens: it
+is written readable by its owner only; delete it once the server runs on
+hoie-database.
+
+To keep the server stopped for the whole move instead, stop it (step 4)
+before step 3, and run `bun scripts/migrate-from-postgres.ts` in place of
+steps 3 and 5. It copies and checks every table, and can be run again if it
+stopped part way.
 
 Postgres is left as it was. To go back, start the previous image on the
 old `DATABASE_URL`; what was written since the move stays behind in
