@@ -1,17 +1,16 @@
 //! Everything a handler needs, built once at start: configuration, the pool,
-//! keys, the mail queue and the alert webhook. A request works on an `App`
-//! of its own, whose services stay the same from its start to its end.
+//! keys, the mail queue and the alerts. A request works on an `App` of its
+//! own, whose services stay the same from its start to its end.
 
-use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use deadpool_postgres::Pool;
-use serde_json::json;
 use tokio::sync::Semaphore;
 
+use crate::alerts::{Alert, Alerts};
 use crate::config::Config;
 use crate::crypto::Encrypter;
 use crate::db::{Pinger, Tx, Q};
@@ -31,13 +30,12 @@ pub struct Shared {
     pub hasher: Hasher,
     pub http: reqwest::Client,
     pub mailer: Mailer,
+    pub alerts: Arc<Alerts>,
     pub pinger: Pinger,
     /// Not healthy until the schema and a signing key are in place.
     pub ready: AtomicBool,
     mail_slots: Arc<Semaphore>,
     mails_in_flight: Arc<AtomicUsize>,
-    alerts_in_flight: Arc<AtomicUsize>,
-    error_alerts: Mutex<HashMap<String, Instant>>,
     log_to_stderr: bool,
 }
 
@@ -58,24 +56,6 @@ impl Deref for App {
 }
 
 const MAX_QUEUED_EMAILS: usize = 200;
-const ERROR_ALERT_COOLDOWN: Duration = Duration::from_secs(60);
-const MAX_ERROR_ALERT_KEYS: usize = 256;
-
-fn should_alert_error(last: &mut HashMap<String, Instant>, key: &str, now: Instant) -> bool {
-    if last.get(key).is_some_and(|&at| now.saturating_duration_since(at) < ERROR_ALERT_COOLDOWN) {
-        return false;
-    }
-    if last.len() >= MAX_ERROR_ALERT_KEYS {
-        last.retain(|_, &mut at| now.saturating_duration_since(at) < ERROR_ALERT_COOLDOWN);
-        if last.len() >= MAX_ERROR_ALERT_KEYS {
-            if let Some(oldest) = last.iter().min_by_key(|(_, &at)| at).map(|(k, _)| k.clone()) {
-                last.remove(&oldest);
-            }
-        }
-    }
-    last.insert(key.to_string(), now);
-    true
-}
 
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).use_preconfigured_tls(crate::tls::client_config()).build().expect("an HTTP client")
@@ -95,19 +75,19 @@ impl App {
         let services = config.services.clone();
         let file = services.all().iter().filter(|s| s.source == crate::services::Source::File).map(|s| (**s).clone()).collect();
         let crypt = Encrypter::new(config.encryption_key.clone(), config.decryption_keys.clone());
+        let http = http_client();
         let shared = Shared {
             crypt,
             keys: KeyStore::new(),
             registry: ServiceRegistry::new(file, log_to_stderr),
             hasher: Hasher::new(),
-            http: http_client(),
+            alerts: Arc::new(Alerts::new(config.monitor_events.clone(), config.alert_webhook_url.clone(), http.clone())),
+            http,
             mailer,
             pinger: Pinger::new(pool.clone(), Duration::from_millis(2000)),
             ready: AtomicBool::new(false),
             mail_slots: Arc::new(Semaphore::new(2)),
             mails_in_flight: Arc::new(AtomicUsize::new(0)),
-            alerts_in_flight: Arc::new(AtomicUsize::new(0)),
-            error_alerts: Mutex::new(HashMap::new()),
             log_to_stderr,
             pool,
             config,
@@ -132,17 +112,12 @@ impl App {
         log_line(self.shared.log_to_stderr, line);
     }
 
-    /// Logs a server error and posts it to `ALERT_WEBHOOK_URL`, at most once
-    /// per `key` per minute so a broken dependency cannot flood the webhook.
-    pub fn error(&self, key: &str, reason: &str) {
-        self.log(reason);
-        let notify = {
-            let mut last = self.shared.error_alerts.lock().unwrap_or_else(|p| p.into_inner());
-            should_alert_error(&mut last, key, Instant::now())
-        };
-        if notify {
-            self.alert(format!("auth: {reason}"));
-        }
+    /// Logs a server error and alerts it (alerts.rs): pushed to the monitor
+    /// each time, and posted to the webhook at most once per key per minute
+    /// so a broken dependency cannot flood it.
+    pub fn error(&self, alert: Alert) {
+        self.log(alert.title());
+        self.alert(alert);
     }
 
     /// Queues an email; sending happens after the caller's response, so an
@@ -150,7 +125,7 @@ impl App {
     pub fn mail(&self, msg: MailMessage) {
         let shared = self.shared.clone();
         if shared.mails_in_flight.load(Ordering::SeqCst) >= MAX_QUEUED_EMAILS {
-            self.error("mail:queue-full", "email dropped: the send queue is full");
+            self.error(Alert::server_error("mail.queue_full", "mail:queue-full".into(), "email dropped: the send queue is full".into()));
             return;
         }
         shared.mails_in_flight.fetch_add(1, Ordering::SeqCst);
@@ -159,7 +134,7 @@ impl App {
             let slot = shared.mail_slots.clone().acquire_owned().await;
             // The mail module's own errors name an SMTP code and command and nothing else.
             if let Err(e) = shared.mailer.send(&msg).await {
-                app.error(&format!("mail:{}", e.0), &format!("email failed: {}", e.0));
+                app.error(Alert::server_error("mail.failed", format!("mail:{}", e.0), format!("email failed: {}", e.0)));
             }
             drop(slot);
             shared.mails_in_flight.fetch_sub(1, Ordering::SeqCst);
@@ -173,62 +148,19 @@ impl App {
         }
     }
 
-    /// Posts to the deployment's alert webhook, when it has one, after the
-    /// caller's response.
-    pub fn alert(&self, text: String) {
-        let Some(url) = self.shared.config.alert_webhook_url.clone() else { return };
-        let shared = self.shared.clone();
-        shared.alerts_in_flight.fetch_add(1, Ordering::SeqCst);
-        tokio::spawn(async move {
-            post_alert(&shared.http, &url, &text, |line| log_line(shared.log_to_stderr, line)).await;
-            shared.alerts_in_flight.fetch_sub(1, Ordering::SeqCst);
-        });
+    /// Sends an alert to the deployment's monitor or webhook (alerts.rs),
+    /// after the caller's response.
+    pub fn alert(&self, alert: Alert) {
+        let to_stderr = self.shared.log_to_stderr;
+        self.shared.alerts.spawn(alert, move |line| log_line(to_stderr, line));
     }
 
-    /// Settles once every alert posted has been answered or has failed.
+    /// Settles once every alert raised has been sent.
     pub async fn drain_alerts(&self) {
-        while self.shared.alerts_in_flight.load(Ordering::SeqCst) > 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        self.shared.alerts.drain().await;
     }
 
     pub async fn breached(&self, password: &str) -> bool {
         is_breached(&self.shared.http, &self.shared.config.breached_passwords_url, password).await
-    }
-}
-
-/// Posts `{"text": …}`, the shape chat webhooks take. The URL is never logged:
-/// it can carry a token.
-pub async fn post_alert(client: &reqwest::Client, url: &str, text: &str, log: impl Fn(&str)) {
-    let request = client.post(url).header("Content-Type", "application/json").body(json!({ "text": text }).to_string()).timeout(Duration::from_millis(5000));
-    match request.send().await {
-        Ok(res) if res.status().is_success() => {}
-        Ok(res) => log(&format!("alert webhook answered {}", res.status().as_u16())),
-        Err(e) => log(&format!("alert webhook failed: {}", if e.is_timeout() { "TimeoutError" } else { "Error" })),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn error_alerts_dedupe_per_key_for_a_minute() {
-        let mut last = HashMap::new();
-        let t0 = Instant::now();
-        assert!(should_alert_error(&mut last, "mail:535", t0));
-        assert!(!should_alert_error(&mut last, "mail:535", t0 + Duration::from_secs(59)));
-        assert!(should_alert_error(&mut last, "http:POST:v1.users:Error", t0 + Duration::from_secs(10)));
-        assert!(should_alert_error(&mut last, "mail:535", t0 + ERROR_ALERT_COOLDOWN));
-    }
-
-    #[test]
-    fn error_alert_map_stays_bounded() {
-        let mut last = HashMap::new();
-        let t0 = Instant::now();
-        for i in 0..(MAX_ERROR_ALERT_KEYS + 32) {
-            assert!(should_alert_error(&mut last, &format!("k:{i}"), t0 + Duration::from_millis(i as u64)));
-        }
-        assert!(last.len() <= MAX_ERROR_ALERT_KEYS);
     }
 }

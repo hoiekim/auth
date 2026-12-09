@@ -29,8 +29,18 @@ pub struct Config {
     pub audit_retention_days: i32,
     pub allow_account_deletion: bool,
     pub alert_webhook_url: Option<String>,
+    /// Where alerts go first, as events, when both its URL and its token are set.
+    pub monitor_events: Option<MonitorEvents>,
     /// The range API the breached-password check asks (§9.1), without a trailing slash.
     pub breached_passwords_url: String,
+}
+
+/// A monitor's events endpoint and the bearer token it knows this
+/// deployment by. Not `Debug`: the token is a secret.
+#[derive(Clone)]
+pub struct MonitorEvents {
+    pub url: String,
+    pub token: String,
 }
 
 #[derive(Debug)]
@@ -180,6 +190,20 @@ pub fn load_config(env: &dyn Fn(&str) -> Option<String>, read_file: &dyn Fn(&str
         }
     }
 
+    // Neither is echoed: a mistake in one can be the other's value. With
+    // either left out, alerts go to the alert webhook alone.
+    let monitor_url = value("MONITOR_EVENTS_URL");
+    let usable = Url::parse(&monitor_url).is_ok_and(|url| (url.scheme() == "https" || url.scheme() == "http") && url.username().is_empty() && url.password().unwrap_or("").is_empty());
+    if !monitor_url.is_empty() && !usable {
+        problems.push("MONITOR_EVENTS_URL must be an http(s) URL without credentials".into());
+    }
+    // Sent as `Authorization: Bearer <token>`.
+    let monitor_token = value("MONITOR_EVENTS_TOKEN");
+    if !monitor_token.bytes().all(|b| b.is_ascii_graphic()) {
+        problems.push("MONITOR_EVENTS_TOKEN must be printable ASCII without spaces".into());
+    }
+    let monitor_events = (!monitor_url.is_empty() && !monitor_token.is_empty()).then_some(MonitorEvents { url: monitor_url, token: monitor_token });
+
     let mut breached_passwords_url = BREACHED_PASSWORDS_URL.to_string();
     let raw_breached = value("BREACHED_PASSWORDS_URL");
     if !raw_breached.is_empty() {
@@ -209,6 +233,7 @@ pub fn load_config(env: &dyn Fn(&str) -> Option<String>, read_file: &dyn Fn(&str
         audit_retention_days,
         allow_account_deletion,
         alert_webhook_url,
+        monitor_events,
         breached_passwords_url,
     })
 }

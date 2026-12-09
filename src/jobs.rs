@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
+use crate::alerts::Alert;
 use crate::app::App;
 use crate::db::Tx;
 use crate::error::Result;
@@ -67,7 +68,8 @@ pub fn start_jobs(app: &App) -> Jobs {
                 _ = outbox_stop.changed() => return,
             }
             if let Err(e) = deliver_due(&outbox_app, 20).await {
-                outbox_app.error(&format!("job:outbox:{}", e.name()), &format!("outbox delivery failed: {}", e.name()));
+                let alert = Alert::server_error("job.failed", format!("job:outbox:{}", e.name()), format!("outbox delivery failed: {}", e.name()));
+                outbox_app.error(alert.field("job", "outbox").field("error", e.name()));
             }
         }
     });
@@ -88,7 +90,8 @@ pub fn start_jobs(app: &App) -> Jobs {
             }
             .await;
             if let Err(e) = pass {
-                hourly_app.error(&format!("job:housekeeping:{}", e.name()), &format!("housekeeping failed: {}", e.name()));
+                let alert = Alert::server_error("job.failed", format!("job:housekeeping:{}", e.name()), format!("housekeeping failed: {}", e.name()));
+                hourly_app.error(alert.field("job", "housekeeping").field("error", e.name()));
             }
         }
     });

@@ -90,6 +90,8 @@ describe.skipIf(!enabled)("configuration", () => {
           AUDIT_RETENTION_DAYS: "0",
           ALLOW_ACCOUNT_DELETION: "yes",
           ALERT_WEBHOOK_URL: `ftp://alerts.example.com/${SECRET}`,
+          MONITOR_EVENTS_URL: `https://user:${SECRET}@monitor.example.com/events`,
+          MONITOR_EVENTS_TOKEN: `${SECRET} two`,
           BREACHED_PASSWORDS_URL: `https://user:${SECRET}@pwned.example.com/range`,
         },
         [
@@ -106,6 +108,8 @@ describe.skipIf(!enabled)("configuration", () => {
           'AUDIT_RETENTION_DAYS must be a whole number of days from 1 to 36500, not "0"',
           'ALLOW_ACCOUNT_DELETION must be "true" or "false"',
           "ALERT_WEBHOOK_URL must be an http(s) URL",
+          "MONITOR_EVENTS_URL must be an http(s) URL without credentials",
+          "MONITOR_EVENTS_TOKEN must be printable ASCII without spaces",
           "BREACHED_PASSWORDS_URL must be an http(s) URL without credentials, a query or a fragment",
         ],
       );
@@ -342,6 +346,20 @@ describe.skipIf(!enabled)("configuration", () => {
         await refused({ ALERT_WEBHOOK_URL: value }, ["ALERT_WEBHOOK_URL must be an http(s) URL"]);
       },
     );
+
+    test.each([
+      `ftp://monitor.example.com/${SECRET}`,
+      `monitor.example.com/events/${SECRET}`,
+      `not a url ${SECRET}`,
+      `https://user:${SECRET}@monitor.example.com/events`,
+      `https://${SECRET}@monitor.example.com/events`,
+    ])("MONITOR_EVENTS_URL=%p is refused, not echoed", async (value) => {
+      await refused({ MONITOR_EVENTS_URL: value, MONITOR_EVENTS_TOKEN: "t0ken" }, ["MONITOR_EVENTS_URL must be an http(s) URL without credentials"]);
+    });
+
+    test.each([`${SECRET} two`, `${SECRET}\ttab`, `${SECRET}\u0001`, `tök-${SECRET}`])("MONITOR_EVENTS_TOKEN=%p is refused, not echoed", async (value) => {
+      await refused({ MONITOR_EVENTS_URL: "https://monitor.example.com/events", MONITOR_EVENTS_TOKEN: value }, ["MONITOR_EVENTS_TOKEN must be printable ASCII without spaces"]);
+    });
 
     test.each([
       "ftp://pwned.example.com/range",

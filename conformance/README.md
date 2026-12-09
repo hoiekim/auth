@@ -103,14 +103,15 @@ writes by itself.
 |---|---|---|
 | `HttpSink`, `/range/…` | the Pwned Passwords range API (`src/passwords.rs`) | `GET /range/<five hex characters>`; else its 400 "The hash prefix was not in a valid format" (405 for another method) |
 | `HttpSink`, `/events/<service>` | an app's `events_url` (`src/events.rs`, `docs/DESIGN.md` §7.4) | RFC 8935 §2 and what `client/auth-client.ts` checks before it acts on an event: `POST`, `Content-Type: application/secevent+jwt`, a compact JWS with `alg` EdDSA, `typ` `secevent+jwt`, no `crit`, a `kid` the JWKS publishes and a signature that verifies under it, `iss` the issuer, `aud` the service, a numeric `iat` not in the future, a `jti`, exactly one event, and its payload's fields; else RFC 8935's 400 `{"err", "description"}` |
-| `HttpSink`, `/alert`, and `mail.test.ts`'s own webhook (`refusedAlert`) | the alert webhook, a chat webhook (`src/app.rs` `post_alert`) | `POST`, `Content-Type: application/json`, a JSON body with a non-empty `"text"`; else 400 `invalid_payload` or `no_text` |
+| `HttpSink`, `/alert`, and `mail.test.ts`'s own webhook (`refusedAlert`) | the alert webhook, a chat webhook (`src/alerts.rs` `post_alert`) | `POST`, `Content-Type: application/json`, a JSON body with a non-empty `"text"`; else 400 `invalid_payload` or `no_text` |
+| `HttpSink`, `/monitor/events` | a monitor's events endpoint (`src/alerts.rs`, `docs/DESIGN.md` §11) | `POST` with `Authorization: Bearer` and the token it knows the deployment by (401 `{"error": "Unauthorized"}`), a body of at most 64 KiB (413), and one event or a list of 1 to 50, each with a `kind` of `[a-z0-9][a-z0-9_.-]*` up to 64, a `severity` of `info`, `warning` or `error`, a non-blank `title`, string `detail`, `key` and `id` (1 to 128 bytes), a boolean `notify`, and `fields` of at most 20 names up to 64 characters with a string, number, boolean or null each; else 400 `{"error"}` naming the field. It answers 202 `{"accepted", "duplicates"}`, an id it already took counting as a duplicate |
 | `SmtpSink` | the SMTP server (`src/mail.rs`) | RFC 5321 §4.1.4's order (EHLO with a name, then MAIL, RCPT, DATA; RSET), `MAIL FROM:<…>` and `RCPT TO:<…>`, AUTH only when offered and, once offered, before MAIL (RFC 4954), AUTH PLAIN's encoding (RFC 4616), no command it does not offer; else Postfix's reply |
 
 A refused request gets the real service's error and is recorded in
 `contract.ts`; `preload.ts` fails the test that was running, even when the
 server coped with the error. A reply a test scripts (`smtp.replies`,
-`http.onEvent`, `http.onRange`) comes only after the checks, so it never
-hides a bad request.
+`http.onEvent`, `http.onRange`, `http.onPush`) comes only after the checks,
+so it never hides a bad request.
 
 A fake checks only what its real service enforces. What the service accepts
 either way but the server promises is asserted by tests on what the fakes
