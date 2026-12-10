@@ -38,6 +38,9 @@ const TITLE_SHOWN: usize = 200;
 const DETAIL_KEPT: usize = 4_000;
 const KEY_KEPT: usize = 200;
 const FIELD_KEPT: usize = 500;
+/// The threshold that has the monitor alarm on every event, under its
+/// cooldown per key, not once a count of them passes one.
+const EVERY_EVENT: &str = ">0";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Severity {
@@ -67,17 +70,19 @@ pub struct Alert {
     text: String,
     /// A server error's: the webhook gets one per key per minute at most.
     throttled: bool,
-    /// Whether the monitor tells the operator of it, not only records it.
-    /// Every alert auth raises does, and so goes to the webhook while the
-    /// monitor holds pushes back; one that didn't would be dropped.
-    notify: bool,
+    /// When the monitor tells the operator of it, not only records it: `>0`,
+    /// on each one, for every alert auth raises, which so goes to the
+    /// webhook while the monitor holds pushes back. One that alarmed on a
+    /// count of its key (`>N/<window>`), which only the monitor keeps, would
+    /// be dropped.
+    threshold: &'static str,
 }
 
 impl Alert {
     /// The webhook's text is the title after `auth: `.
     pub fn new(kind: &'static str, severity: Severity, title: String) -> Alert {
         let text = format!("auth: {title}");
-        Alert { kind, severity, title, key: None, fields: Map::new(), text, throttled: false, notify: true }
+        Alert { kind, severity, title, key: None, fields: Map::new(), text, throttled: false, threshold: EVERY_EVENT }
     }
 
     /// A change an `auth:admin` made through the administration endpoints
@@ -127,6 +132,12 @@ impl Alert {
         &self.title
     }
 
+    /// Whether the monitor alarms on it alone (`>0`), not on a count of its
+    /// key: such an alert is one the webhook can tell in the monitor's place.
+    fn alarms_alone(&self) -> bool {
+        self.threshold == EVERY_EVENT
+    }
+
     /// The event a monitor is pushed, cut to what a monitor keeps. A title
     /// too long for a monitor to show whole goes in `detail` too, which keeps
     /// far more of it (a list of redirect URIs, say); the webhook gets the
@@ -149,7 +160,7 @@ impl Alert {
             });
             event["fields"] = Value::Object(fields.collect());
         }
-        event["notify"] = json!(self.notify);
+        event["threshold"] = json!(self.threshold);
         event
     }
 }
@@ -167,20 +178,21 @@ fn cut(text: &str, max: usize) -> String {
 #[derive(Debug, PartialEq)]
 enum Pushed {
     Taken,
-    /// A 429: the monitor is up, and takes no event that doesn't notify from
-    /// this deployment for this long. (It refuses one that does with a 503,
-    /// a failure like any other.)
+    /// A 429: the monitor is up, and takes no event that doesn't alarm alone
+    /// from this deployment for this long. (A push holding one that does,
+    /// with the threshold `>0`, it refuses with a 503, a failure like any
+    /// other.)
     HeldBack(Duration),
     Failed(String),
 }
 
 impl Pushed {
     /// Whether the alert goes to the webhook: one the monitor failed, and one
-    /// it held back that notifies.
-    fn falls_back(&self, notifies: bool) -> bool {
+    /// it held back that alarms alone.
+    fn falls_back(&self, alarms_alone: bool) -> bool {
         match self {
             Pushed::Taken => false,
-            Pushed::HeldBack(_) => notifies,
+            Pushed::HeldBack(_) => alarms_alone,
             Pushed::Failed(_) => true,
         }
     }
@@ -190,9 +202,9 @@ impl Pushed {
 #[derive(Debug, PartialEq)]
 enum Route {
     Push,
-    /// Held back by a 429, and notifies.
+    /// Held back by a 429, and alarms alone.
     Webhook,
-    /// Held back by a 429, and doesn't notify.
+    /// Held back by a 429, and doesn't alarm alone.
     Drop,
 }
 
@@ -201,20 +213,20 @@ enum Route {
 struct MonitorState {
     held_until: Option<Instant>,
     failed: u64,
-    /// Alerts held back by a 429 that notify, and so went to the webhook.
+    /// Alerts held back by a 429 that alarm alone, and so went to the webhook.
     held: u64,
-    /// Alerts held back by a 429 that don't notify, and so were dropped.
+    /// Alerts held back by a 429 that don't alarm alone, and so were dropped.
     dropped: u64,
     logged_at: Option<Instant>,
 }
 
 impl MonitorState {
     /// Whether an alert is pushed now: not while a 429 holds pushes back.
-    fn admit(&mut self, notifies: bool, now: Instant) -> Route {
+    fn admit(&mut self, alarms_alone: bool, now: Instant) -> Route {
         match self.held_until {
             Some(until) if now < until => {
-                self.hold(notifies);
-                if notifies {
+                self.hold(alarms_alone);
+                if alarms_alone {
                     Route::Webhook
                 } else {
                     Route::Drop
@@ -227,8 +239,8 @@ impl MonitorState {
         }
     }
 
-    fn hold(&mut self, notifies: bool) {
-        if notifies {
+    fn hold(&mut self, alarms_alone: bool) {
+        if alarms_alone {
             self.held += 1;
         } else {
             self.dropped += 1;
@@ -237,13 +249,13 @@ impl MonitorState {
 
     /// Records a push's outcome, and answers a line to log, at most one per
     /// minute: what happened, and what else has since the last line.
-    fn record(&mut self, pushed: &Pushed, notifies: bool, now: Instant) -> Option<String> {
+    fn record(&mut self, pushed: &Pushed, alarms_alone: bool, now: Instant) -> Option<String> {
         let what = match pushed {
             Pushed::Taken if self.failed + self.held + self.dropped == 0 => return None,
             Pushed::Taken => "resumed".to_string(),
             Pushed::HeldBack(hold) => {
                 self.held_until = Some(now + *hold);
-                self.hold(notifies);
+                self.hold(alarms_alone);
                 format!("answered 429: holding alerts back for {} s", hold.as_secs())
             }
             Pushed::Failed(why) => {
@@ -361,7 +373,7 @@ impl Alerts {
     /// been dropped, or the webhook has answered it or failed.
     pub async fn send(&self, alert: Alert, log: impl Fn(&str)) {
         if let Some(monitor) = &self.monitor {
-            let route = lock(&self.monitor_state).admit(alert.notify, Instant::now());
+            let route = lock(&self.monitor_state).admit(alert.alarms_alone(), Instant::now());
             match route {
                 Route::Push => {}
                 Route::Webhook => return self.post(&alert, log).await,
@@ -371,10 +383,10 @@ impl Alerts {
                 Ok(_slot) => push(&self.http, monitor, &alert.event(&new_id("alr")).to_string()).await,
                 Err(_) => Pushed::Failed(format!("{MAX_PUSHES_IN_FLIGHT} pushes already in flight")),
             };
-            if let Some(line) = lock(&self.monitor_state).record(&pushed, alert.notify, Instant::now()) {
+            if let Some(line) = lock(&self.monitor_state).record(&pushed, alert.alarms_alone(), Instant::now()) {
                 log(&line);
             }
-            if !pushed.falls_back(alert.notify) {
+            if !pushed.falls_back(alert.alarms_alone()) {
                 return;
             }
         }
@@ -444,7 +456,7 @@ mod tests {
         assert_eq!(
             alert.event("alr_1"),
             json!({ "id": "alr_1", "kind": "admin.action", "severity": "info", "title": "alice disabled bob", "key": "admin:user.disable:bob",
-                    "fields": { "admin": "alice", "action": "user.disable", "target": "bob" }, "notify": true })
+                    "fields": { "admin": "alice", "action": "user.disable", "target": "bob" }, "threshold": ">0" })
         );
         assert_eq!(alert.text, "auth: alice disabled bob");
         assert!(!alert.throttled);
@@ -456,7 +468,7 @@ mod tests {
         assert_eq!(
             alert.event("alr_1"),
             json!({ "id": "alr_1", "kind": "admin.action", "severity": "info", "title": "host-cli re-encrypted 3 values under key v2", "key": "admin:encryption.reencrypt",
-                    "fields": { "admin": "host-cli", "action": "encryption.reencrypt", "rewritten": 3 }, "notify": true })
+                    "fields": { "admin": "host-cli", "action": "encryption.reencrypt", "rewritten": 3 }, "threshold": ">0" })
         );
         assert_eq!(alert.text, "auth (break-glass CLI): re-encrypted 3 values under key v2");
     }
@@ -464,7 +476,7 @@ mod tests {
     #[test]
     fn a_server_error_is_an_error_event_under_its_key_and_throttled_on_the_webhook() {
         let alert = Alert::server_error("mail.failed", "mail:535".into(), "email failed: 535".into());
-        assert_eq!(alert.event("alr_1"), json!({ "id": "alr_1", "kind": "mail.failed", "severity": "error", "title": "email failed: 535", "key": "mail:535", "notify": true }));
+        assert_eq!(alert.event("alr_1"), json!({ "id": "alr_1", "kind": "mail.failed", "severity": "error", "title": "email failed: 535", "key": "mail:535", "threshold": ">0" }));
         assert_eq!(alert.text, "auth: email failed: 535");
         assert!(alert.throttled);
     }
@@ -518,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn a_429_holds_pushes_back_until_its_retry_after_has_passed_sending_what_notifies_to_the_webhook() {
+    fn a_429_holds_pushes_back_until_its_retry_after_has_passed_sending_what_alarms_alone_to_the_webhook() {
         let mut state = MonitorState::default();
         let t0 = Instant::now();
         let held = t0 + Duration::from_millis(1999);
@@ -532,12 +544,12 @@ mod tests {
     }
 
     #[test]
-    fn the_webhook_gets_what_the_monitor_failed_and_what_it_held_back_that_notifies() {
+    fn the_webhook_gets_what_the_monitor_failed_and_what_it_held_back_that_alarms_alone() {
         let held_back = Pushed::HeldBack(Duration::from_secs(2));
-        for notifies in [true, false] {
-            assert!(!Pushed::Taken.falls_back(notifies));
-            assert!(Pushed::Failed("answered 503".into()).falls_back(notifies));
-            assert_eq!(held_back.falls_back(notifies), notifies);
+        for alarms_alone in [true, false] {
+            assert!(!Pushed::Taken.falls_back(alarms_alone));
+            assert!(Pushed::Failed("answered 503".into()).falls_back(alarms_alone));
+            assert_eq!(held_back.falls_back(alarms_alone), alarms_alone);
         }
     }
 
@@ -639,8 +651,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn while_a_429_holds_pushes_back_what_notifies_goes_to_the_webhook_and_what_doesnt_is_dropped() {
-        let quiet = |title: &str| Alert { notify: false, ..Alert::new("k", Severity::Info, title.into()) };
+    async fn while_a_429_holds_pushes_back_what_alarms_alone_goes_to_the_webhook_and_what_doesnt_is_dropped() {
+        let quiet = |title: &str| Alert { threshold: ">20/1h", ..Alert::new("k", Severity::Info, title.into()) };
         let loud = |title: &str| Alert::new("k", Severity::Info, title.into());
         let counts = |a: &Arc<AtomicUsize>, b: &Arc<AtomicUsize>| (a.load(Ordering::SeqCst), b.load(Ordering::SeqCst));
         for (first, first_posted) in [(quiet("first"), 0), (loud("first"), 1)] {
