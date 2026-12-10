@@ -118,11 +118,13 @@ bearer token.
 | `EMAIL_FROM` | yes | — | The sender of auth's emails: `auth@example.com` or `Example Auth <auth@example.com>` |
 | `AUDIT_RETENTION_DAYS` | no | `365` | Days of audit log kept; lower it under a shorter retention rule |
 | `ALLOW_ACCOUNT_DELETION` | no | `false` | `true` lets people delete their own accounts (U14), for example where a store requires it |
-| `ALERT_WEBHOOK_URL` | no | — | An http(s) URL that receives `{"text": "…"}` on every change an `auth:admin` makes through the administration endpoints (`docs/DESIGN.md` §7.5), which the admin page calls; every change to who administers auth; every change the break-glass CLI makes to users, access, secrets, encryption or imported data; a held copy of a service taking effect; a reused refresh token; every event given up (after 24 hours, or at its next attempt once its service has no `events_url`); and server errors (unhandled 500s/panics, background job failures, failed emails, and a full mail queue, rate-limited to once per error key per minute) |
+| `ALERT_WEBHOOK_URL` | no | — | An http(s) URL that receives `{"text": "…"}` on every change an `auth:admin` makes through the administration endpoints (`docs/DESIGN.md` §7.5), which the admin page calls; every change to who administers auth; every change the break-glass CLI makes to users, access, secrets, encryption or imported data; a held copy of a service taking effect; a reused refresh token; every event given up (after 24 hours, or at its next attempt once its service has no `events_url`); and server errors (unhandled 500s/panics, background job failures, failed emails, and a full mail queue, rate-limited to once per error key per minute). With a monitor set below, it gets only what the monitor can't take. |
+| `MONITOR_EVENTS_URL` | no | — | A monitor's events endpoint, an http(s) URL without credentials, that takes each of those alerts first, as a JSON event (`docs/DESIGN.md` §11). With it or `MONITOR_EVENTS_TOKEN` unset, alerts go to `ALERT_WEBHOOK_URL` alone. A push the monitor doesn't take (no answer, a timeout or a `5xx`, each tried once more a second later, or any other answer but a `2xx`) goes to `ALERT_WEBHOOK_URL` instead, as it would without a monitor, and the reason is logged at most once a minute. That includes the `503` a monitor answers when this deployment is over its rate or storage limits: its retry comes a second later, not after its `Retry-After`. A `429` holds pushes back for its `Retry-After` (at most 5 minutes), and the alerts meanwhile go to `ALERT_WEBHOOK_URL`; a monitor answers one only to events that don't notify, and every alert auth raises notifies. |
+| `MONITOR_EVENTS_TOKEN` | with `MONITOR_EVENTS_URL` | — | The bearer token the monitor knows this deployment by, printable ASCII without spaces. It is minted on the monitor's side (for example `openssl rand -hex 32`) and registered there as this deployment's source. |
 | `BREACHED_PASSWORDS_URL` | no | `https://api.pwnedpasswords.com/range` | The range API the breached-password check asks (`docs/DESIGN.md` §9.1), as `<URL>/<five hex characters of the SHA-1>`: an http(s) URL without credentials, a query or a fragment. A deployment sets it to its own mirror of the public API. |
 
 Secrets (`DATABASE_URL`, `AUTH_ENCRYPTION_KEY` and `AUTH_DECRYPTION_KEYS`, the password in `SMTP_URL`,
-a token in `ALERT_WEBHOOK_URL`) come from the deployment's secret store into
+a token in `ALERT_WEBHOOK_URL`, `MONITOR_EVENTS_TOKEN`) come from the deployment's secret store into
 the environment, never from the image or the database.
 
 ### Connecting to Postgres
@@ -299,8 +301,8 @@ No app's role can connect to the `auth` database.
 - Apps make their back-channel calls over a private network where the
   deployment has one, or over HTTPS otherwise; browsers reach auth through the
   proxy.
-- Outbound, auth reaches the SMTP server, the alert webhook, each service's
-  `events_url`, and `https://api.pwnedpasswords.com`, or the mirror
+- Outbound, auth reaches the SMTP server, the alert webhook, the monitor
+  `MONITOR_EVENTS_URL` names, each service's `events_url`, and `https://api.pwnedpasswords.com`, or the mirror
   `BREACHED_PASSWORDS_URL` names, for the
   breached-password check (`docs/DESIGN.md` §9.1). That check allows the
   password when the API can't be reached, so blocking it turns the check

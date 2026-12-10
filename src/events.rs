@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use crate::alerts::{Alert, Severity};
 use crate::app::App;
 use crate::crypto::new_id;
 use crate::db::Q;
@@ -137,7 +138,8 @@ async fn deliver_one(app: &App, row: Due) -> Result<()> {
     if give_up {
         app.db().execute("UPDATE outbox SET failed_at = now() WHERE id = $1", &[&row.id]).await?;
         app.log(&format!("event {} for {} given up after {} attempts", row.id, row.service, row.attempts));
-        app.alert(format!("auth: gave up delivering an event to {} after {} attempts", row.service, row.attempts));
+        let alert = Alert::new("event.given_up", Severity::Error, format!("gave up delivering an event to {} after {} attempts", row.service, row.attempts));
+        app.alert(alert.key(format!("event.given_up:{}", row.service)).field("service", row.service.as_str()).field("attempts", row.attempts).field("outbox_id", row.id));
     } else {
         app.db().execute("UPDATE outbox SET next_attempt_at = now() + make_interval(secs => $2) WHERE id = $1", &[&row.id, &backoff]).await?;
     }

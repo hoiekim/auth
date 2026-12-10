@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use tokio_postgres::Row;
 
+use crate::alerts::{Alert, Severity};
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::db::Tx;
@@ -128,6 +129,7 @@ fn alert_auth_access(tx: &Tx, app: &App, user_id: &str, role: Option<&str>, acto
         Some(role) => format!("{user_id} was given auth:{role}"),
         None => format!("{user_id} lost auth access"),
     };
-    let (app, text) = (app.clone(), format!("auth: {what} by {actor}"));
-    tx.after(move || app.alert(text));
+    let alert = Alert::new("auth_access.changed", Severity::Warning, format!("{what} by {actor}"));
+    let (app, alert) = (app.clone(), alert.key(format!("auth_access.changed:{user_id}")).field("user", user_id).field("role", role).field("actor", actor));
+    tx.after(move || app.alert(alert));
 }

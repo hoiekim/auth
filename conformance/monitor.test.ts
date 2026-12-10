@@ -1,0 +1,450 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { randomBytes } from "node:crypto";
+import { expectViolation } from "./contract";
+import { b64u, backChannel, Browser, defaultServices, enabled, MONITOR, MONITOR_TOKEN, newId, sha256, signInTo, Stack, waitFor, type ServerProcess, type TestUser } from "./harness";
+
+// Alerts pushed to a monitor's events endpoint (docs/DESIGN.md §11,
+// docs/DEPLOYMENT.md §3): the event each alert becomes, its token and id,
+// and the alert webhook as the fallback for every answer but a 2xx.
+
+setDefaultTimeout(30_000);
+
+const unique = (prefix: string) => `${prefix}-${randomBytes(3).toString("hex")}`;
+const ALERT_ID = /^alr_[0-9a-hjkmnp-tv-z]{26}$/;
+
+// A Browser that talks to another copy of the server on the same database.
+function browserOn(stack: Stack, copy: ServerProcess, from?: Browser): Browser {
+  const view = Object.create(stack) as Stack;
+  Object.defineProperty(view, "url", { value: copy.url });
+  const browser = new Browser(view);
+  for (const [k, v] of from?.cookies ?? []) browser.cookies.set(k, v);
+  return browser;
+}
+
+describe.skipIf(!enabled)("alerts to a monitor", () => {
+  let stack: Stack;
+  let admin: { user: TestUser; browser: Browser };
+  beforeAll(async () => {
+    stack = await Stack.start();
+    admin = await stack.admin();
+  });
+  afterAll(async () => {
+    await stack.stop();
+  });
+  beforeEach(async () => {
+    await stack.resetLimits();
+    stack.http.onPush = () => null;
+    stack.http.onAlert = () => 200;
+    stack.smtp.advertiseAuth = false;
+    stack.smtp.replies = {};
+  });
+
+  const monitored = (env: Record<string, string | undefined> = {}) => ({ MONITOR_EVENTS_URL: stack.http.monitorUrl, MONITOR_EVENTS_TOKEN: MONITOR_TOKEN, ...env });
+  // A copy of the server with `env`, healthy; stopping it settles every alert it raised.
+  const copyWith = async (env: Record<string, string | undefined>) => {
+    const copy = await stack.spawn({ env });
+    await copy.ready();
+    return copy;
+  };
+  // An admin action through `copy`: the user it disabled, and the title of its alert.
+  const disableVia = async (copy: ServerProcess) => {
+    const user = await stack.user({ username: unique("target") });
+    expect((await browserOn(stack, copy, admin.browser).api("PATCH", `/v1/users/${user.id}`, { disabled: true })).status).toBe(200);
+    return { user, title: `${admin.user.username} disabled ${user.username}` };
+  };
+  const disabledEvent = (user: TestUser) => ({
+    id: expect.stringMatching(ALERT_ID),
+    kind: "admin.action",
+    severity: "info",
+    title: `${admin.user.username} disabled ${user.username}`,
+    key: `admin:user.disable:${user.username}`,
+    fields: { admin: admin.user.username, action: "user.disable", target: user.username },
+    notify: true,
+  });
+  const monitorLines = (copy: ServerProcess) => copy.logs.filter((l) => l.startsWith("monitor push"));
+
+  test("an alert is pushed as one event, with the bearer token, and the webhook gets nothing", async () => {
+    const copy = await copyWith(monitored());
+    const { user, title } = await disableVia(copy);
+    const push = await waitFor(() => stack.http.pushesOf(title)[0], "the push");
+    await copy.stop();
+    expect({ method: push.method, authorization: push.authorization, contentType: push.contentType }).toEqual({
+      method: "POST",
+      authorization: `Bearer ${MONITOR_TOKEN}`,
+      contentType: "application/json",
+    });
+    expect(JSON.parse(push.body)).toEqual(disabledEvent(user));
+    expect(stack.http.pushesOf(title)).toHaveLength(1);
+    expect(stack.alerts).not.toContain(`auth: ${title}`);
+    expect(monitorLines(copy)).toEqual([]);
+    expect(copy.logText()).not.toContain(MONITOR_TOKEN);
+  });
+
+  test("the URL and the token are read trimmed", async () => {
+    const copy = await copyWith(monitored({ MONITOR_EVENTS_URL: ` ${stack.http.monitorUrl}\t`, MONITOR_EVENTS_TOKEN: ` ${MONITOR_TOKEN} ` }));
+    const { title } = await disableVia(copy);
+    const push = await waitFor(() => stack.http.pushesOf(title)[0], "the push");
+    await copy.stop();
+    expect(push.authorization).toBe(`Bearer ${MONITOR_TOKEN}`);
+    expect(stack.alerts).not.toContain(`auth: ${title}`);
+  });
+
+  test("each alert has an id of its own", async () => {
+    const copy = await copyWith(monitored());
+    const first = await disableVia(copy);
+    const second = await disableVia(copy);
+    const a = await waitFor(() => stack.http.pushesOf(first.title)[0], "the first push");
+    const b = await waitFor(() => stack.http.pushesOf(second.title)[0], "the second push");
+    await copy.stop();
+    expect(JSON.parse(a.body).id).not.toBe(JSON.parse(b.body).id);
+  });
+
+  describe("the webhook as the fallback", () => {
+    test("a 404, from a monitor that doesn't know the source: not tried again, posted to the webhook, logged once a minute", async () => {
+      stack.http.onPush = () => Response.json({ error: "Not found" }, { status: 404 });
+      const copy = await copyWith(monitored());
+      const first = await disableVia(copy);
+      await stack.http.waitForAlert(`auth: ${first.title}`);
+      const second = await disableVia(copy);
+      await stack.http.waitForAlert(`auth: ${second.title}`);
+      await copy.stop();
+      expect(stack.http.pushesOf(first.title)).toHaveLength(1);
+      expect(stack.http.pushesOf(second.title)).toHaveLength(1);
+      expect(monitorLines(copy)).toEqual(["monitor push failed: answered 404"]);
+    });
+
+    test("a 401, for a token the monitor doesn't know: not tried again, posted to the webhook, the token never logged", async () => {
+      expectViolation(MONITOR, /bearer token/);
+      const copy = await copyWith(monitored({ MONITOR_EVENTS_TOKEN: "s3cret-wrong-token" }));
+      const { title } = await disableVia(copy);
+      await stack.http.waitForAlert(`auth: ${title}`);
+      await copy.stop();
+      const [push, ...more] = stack.http.pushesOf(title);
+      expect(more).toEqual([]);
+      expect(push!.authorization).toBe("Bearer s3cret-wrong-token");
+      expect(monitorLines(copy)).toEqual(["monitor push failed: answered 401"]);
+      expect(copy.logText()).not.toContain("s3cret-wrong-token");
+    });
+
+    test("a 500: tried again once, a second later, with the same id, then posted to the webhook", async () => {
+      stack.http.onPush = () => Response.json({ error: "broken" }, { status: 500 });
+      const copy = await copyWith(monitored());
+      const { title } = await disableVia(copy);
+      await stack.http.waitForAlert(`auth: ${title}`);
+      await copy.stop();
+      const pushes = stack.http.pushesOf(title);
+      expect(pushes).toHaveLength(2);
+      expect(pushes[1]!.body).toBe(pushes[0]!.body);
+      expect(pushes[1]!.at - pushes[0]!.at).toBeGreaterThanOrEqual(900);
+      expect(monitorLines(copy)).toEqual(["monitor push failed: answered 500"]);
+    });
+
+    test("a 503 then a 202: the retry is taken, and the webhook gets nothing", async () => {
+      let answered = 0;
+      stack.http.onPush = () => (++answered === 1 ? 503 : null);
+      const copy = await copyWith(monitored());
+      const { user, title } = await disableVia(copy);
+      await waitFor(() => stack.http.pushesOf(title).length === 2, "the retry");
+      await copy.stop();
+      const pushes = stack.http.pushesOf(title);
+      expect(pushes.map((p) => JSON.parse(p.body))).toEqual([disabledEvent(user), disabledEvent(user)]);
+      expect(pushes[1]!.body).toBe(pushes[0]!.body);
+      expect(stack.alerts).not.toContain(`auth: ${title}`);
+      expect(monitorLines(copy)).toEqual([]);
+    });
+
+    test("a monitor that can't be reached: tried again a second later, then posted to the webhook", async () => {
+      const closed = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response() });
+      const port = closed.port;
+      await closed.stop(true);
+      const copy = await copyWith(monitored({ MONITOR_EVENTS_URL: `http://127.0.0.1:${port}/events` }));
+      const raised = Date.now();
+      const { title } = await disableVia(copy);
+      await stack.http.waitForAlert(`auth: ${title}`);
+      expect(Date.now() - raised).toBeGreaterThanOrEqual(900);
+      await copy.stop();
+      expect(monitorLines(copy)).toEqual(["monitor push failed: Error"]);
+    });
+
+    test("a 503 for the monitor's limits: tried again a second later, not after its Retry-After, then posted to the webhook, and the next alert is pushed", async () => {
+      let refusals = 2;
+      stack.http.onPush = () =>
+        refusals-- > 0 ? Response.json({ error: "over the rate limit of 120 events a minute: post its alarms yourself" }, { status: 503, headers: { "Retry-After": "3600" } }) : null;
+      const copy = await copyWith(monitored());
+      const refused = await disableVia(copy);
+      await stack.http.waitForAlert(`auth: ${refused.title}`);
+      const next = await disableVia(copy);
+      await waitFor(() => stack.http.pushesOf(next.title)[0], "the next push");
+      await copy.stop();
+      const pushes = stack.http.pushesOf(refused.title);
+      expect(pushes).toHaveLength(2);
+      expect(pushes[1]!.body).toBe(pushes[0]!.body);
+      expect(pushes[1]!.at - pushes[0]!.at).toBeGreaterThanOrEqual(900);
+      expect(pushes[1]!.at - pushes[0]!.at).toBeLessThan(3000);
+      expect(stack.alerts).not.toContain(`auth: ${next.title}`);
+      expect(monitorLines(copy)).toEqual(["monitor push failed: answered 503"]);
+    });
+  });
+
+  // A monitor answers a 429 only to a push with no event that notifies, and
+  // every alert auth raises notifies (it answers those a 503); auth handles
+  // one all the same. The Rust tests cover an alert that doesn't notify.
+  test("a 429 holds pushes back for its Retry-After, and the alerts meanwhile, which notify, go to the webhook instead", async () => {
+    let first = true;
+    stack.http.onPush = () => {
+      if (!first) return null;
+      first = false;
+      return Response.json({ error: "over the rate limit of 120 events a minute" }, { status: 429, headers: { "Retry-After": "2" } });
+    };
+    const copy = await copyWith(monitored());
+    const refused = await disableVia(copy);
+    await stack.http.waitForAlert(`auth: ${refused.title}`);
+    const held = await disableVia(copy);
+    await stack.http.waitForAlert(`auth: ${held.title}`);
+    await Bun.sleep(2100);
+    const after = await disableVia(copy);
+    await waitFor(() => stack.http.pushesOf(after.title)[0], "the push after the hold");
+    await copy.stop();
+    expect(stack.http.pushesOf(refused.title)).toHaveLength(1);
+    expect(stack.http.pushesOf(held.title)).toEqual([]);
+    expect(stack.http.pushesOf(after.title)).toHaveLength(1);
+    expect(stack.alerts).not.toContain(`auth: ${after.title}`);
+    expect(monitorLines(copy)).toEqual(["monitor push answered 429: holding alerts back for 2 s"]);
+  });
+
+  test.each([
+    ["MONITOR_EVENTS_URL alone", { MONITOR_EVENTS_TOKEN: undefined }],
+    ["MONITOR_EVENTS_TOKEN alone", { MONITOR_EVENTS_URL: undefined }],
+    ["both empty", { MONITOR_EVENTS_URL: "", MONITOR_EVENTS_TOKEN: " " }],
+  ])("%s: the webhook alone, as without either", async (_, env) => {
+    const copy = await copyWith(monitored(env));
+    const { title } = await disableVia(copy);
+    await stack.http.waitForAlert(`auth: ${title}`);
+    await copy.stop();
+    expect(stack.http.pushesOf(title)).toEqual([]);
+    expect(monitorLines(copy)).toEqual([]);
+  });
+
+  describe("server errors", () => {
+    // A copy whose emails fail at AUTH, and a reset asked for through it.
+    const failingMail = async (env: Record<string, string | undefined>) => {
+      stack.smtp.advertiseAuth = true;
+      stack.smtp.replies = { AUTH: "535 5.7.8 bad credentials" };
+      return copyWith({ ...env, SMTP_URL: `smtp://mailer:s3cret-pw@127.0.0.1:${stack.smtp.port}` });
+    };
+    const reason = "email failed: smtp: server answered 535 to AUTH";
+    const failures = (copy: ServerProcess) => copy.logs.filter((l) => l === reason).length;
+
+    test("pushed each time, as an error event under the error's key, and the webhook gets nothing", async () => {
+      const copy = await failingMail(monitored());
+      const before = stack.http.pushesOf(reason).length;
+      const user = await stack.user({ username: unique("mailfail") });
+      for (const n of [1, 2]) {
+        expect((await browserOn(stack, copy).form("/reset", { login: user.username })).status).toBe(200);
+        await waitFor(() => failures(copy) === n, `failure ${n}`);
+      }
+      await waitFor(() => stack.http.pushesOf(reason).length === before + 2, "both pushes");
+      await copy.stop();
+      const events = stack.http.pushesOf(reason).slice(before).map((p) => JSON.parse(p.body));
+      const event = { id: expect.stringMatching(ALERT_ID), kind: "mail.failed", severity: "error", title: reason, key: "mail:smtp: server answered 535 to AUTH", notify: true };
+      expect(events).toEqual([event, event]);
+      expect(events[0].id).not.toBe(events[1].id);
+      expect(stack.alerts).not.toContain(`auth: ${reason}`);
+      expect(copy.logText()).not.toContain("s3cret-pw");
+    });
+
+    test("when the monitor fails them, the webhook still gets one per key per minute", async () => {
+      stack.http.onPush = () => 404;
+      const copy = await failingMail(monitored());
+      const before = stack.alerts.length;
+      const user = await stack.user({ username: unique("mailfail") });
+      for (const n of [1, 2]) {
+        expect((await browserOn(stack, copy).form("/reset", { login: user.username })).status).toBe(200);
+        await waitFor(() => failures(copy) === n, `failure ${n}`);
+      }
+      await copy.stop();
+      expect(stack.alerts.slice(before).filter((a) => a === `auth: ${reason}`)).toHaveLength(1);
+    });
+  });
+
+  test("a held copy taking effect: a warning naming the service, its title cut as a monitor cuts it and whole in detail", async () => {
+    const notes = defaultServices(() => "").services.find((s) => s.name === "notes")!;
+    const uris = ["https://notes.example.com/auth/callback", "https://notes.example.com/new"];
+    const held = { ...notes, clients: [{ ...notes.clients[0]!, redirect_uris: uris, post_logout_redirect_uris: ["https://notes.example.com/"] }] };
+    expect((await admin.browser.api("POST", "/v1/services", held)).status).toBe(201);
+    try {
+      const file = { services: defaultServices((s) => stack.http.eventsUrl(s)).services.filter((s) => s.name !== "notes") };
+      const copy = await stack.spawn({ services: file, env: monitored() });
+      await copy.ready();
+      // Over the 200 UTF-16 units a monitor shows of a title, and within the 4,000 it keeps of a detail.
+      const title = `the held copy of the service notes took effect, the services file no longer declaring it; redirect URIs: ${[...uris, "https://notes.example.com/"].join(", ")}`;
+      expect(title.length).toBeGreaterThan(200);
+      const shown = `${title.slice(0, 199)}…`;
+      const push = await waitFor(() => stack.http.pushesOf(shown)[0], "the push");
+      await copy.stop();
+      expect(JSON.parse(push.body)).toEqual({
+        id: expect.stringMatching(ALERT_ID),
+        kind: "service.held_copy_in_effect",
+        severity: "warning",
+        title: shown,
+        detail: title,
+        key: "service.held_copy_in_effect:notes",
+        fields: { service: "notes" },
+        notify: true,
+      });
+      expect(stack.alerts).not.toContain(`auth: ${title}`);
+    } finally {
+      expect((await admin.browser.api("DELETE", "/v1/services/notes")).status).toBe(204);
+    }
+  });
+
+  describe("the break-glass CLI", () => {
+    test("its alert is pushed, and answered before it exits", async () => {
+      const user = await stack.user({ username: unique("cli") });
+      const title = `host-cli disabled ${user.username}`;
+      let answeredAt = 0;
+      stack.http.onPush = async (p) => {
+        if (!p.body.includes(title)) return null;
+        await Bun.sleep(400);
+        answeredAt = Date.now();
+        return null;
+      };
+      const exit = await stack.cli(["user", "disable", user.username], { env: monitored() });
+      const exitedAt = Date.now();
+      expect({ code: exit.code, out: exit.out }).toEqual({ code: 0, out: [`disabled ${user.username}`] });
+      expect(answeredAt).toBeGreaterThan(0);
+      expect(exitedAt).toBeGreaterThanOrEqual(answeredAt);
+      const [push, ...more] = stack.http.pushesOf(title);
+      expect(more).toEqual([]);
+      expect(JSON.parse(push!.body)).toEqual({
+        id: expect.stringMatching(ALERT_ID),
+        kind: "admin.action",
+        severity: "info",
+        title,
+        key: `admin:user.disable:${user.username}`,
+        fields: { admin: "host-cli", action: "user.disable", target: user.username },
+        notify: true,
+      });
+      expect(stack.alerts).not.toContain(`auth (break-glass CLI): disabled ${user.username}`);
+    });
+
+    test("a change to who administers auth is a warning naming the user, the role and who gave it, answered before it exits", async () => {
+      const username = unique("root");
+      // Raised as the change commits, apart from the CLI's own alert, which
+      // is answered at once: the CLI waits for this one too.
+      let answeredAt = 0;
+      stack.http.onPush = async (p) => {
+        if (!p.body.includes('"kind":"auth_access.changed"')) return null;
+        await Bun.sleep(400);
+        answeredAt = Date.now();
+        return null;
+      };
+      const exit = await stack.cli(["user", "create", "--username", username, "--email", `${username}@example.com`, "--access", "auth:admin", "--print-link"], { env: monitored() });
+      const exitedAt = Date.now();
+      expect(exit.code).toBe(0);
+      expect(answeredAt).toBeGreaterThan(0);
+      expect(exitedAt).toBeGreaterThanOrEqual(answeredAt);
+      const [row] = await stack.db`SELECT id FROM users WHERE username = ${username}`;
+      const title = `${row.id} was given auth:admin by host-cli`;
+      const [push, ...more] = stack.http.pushesOf(title);
+      expect(more).toEqual([]);
+      expect(JSON.parse(push!.body)).toEqual({
+        id: expect.stringMatching(ALERT_ID),
+        kind: "auth_access.changed",
+        severity: "warning",
+        title,
+        key: `auth_access.changed:${row.id}`,
+        fields: { user: row.id, role: "admin", actor: "host-cli" },
+        notify: true,
+      });
+      expect(stack.http.pushesOf(`host-cli created ${username} with auth:admin`)).toHaveLength(1);
+    });
+
+    test("when the monitor fails its push, the webhook gets the alert before it exits, and the output says why", async () => {
+      stack.http.onPush = () => 404;
+      const user = await stack.user({ username: unique("cli") });
+      const exit = await stack.cli(["user", "disable", user.username], { env: monitored() });
+      expect({ code: exit.code, out: exit.out }).toEqual({ code: 0, out: [`disabled ${user.username}`, "monitor push failed: answered 404"] });
+      expect(stack.alerts).toContain(`auth (break-glass CLI): disabled ${user.username}`);
+    });
+  });
+});
+
+describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
+  let stack: Stack;
+  beforeAll(async () => {
+    stack = await Stack.start({ start: false });
+    stack.env = { ...stack.env, MONITOR_EVENTS_URL: stack.http.monitorUrl, MONITOR_EVENTS_TOKEN: MONITOR_TOKEN };
+    await stack.boot();
+  });
+  afterAll(async () => {
+    await stack.stop();
+  });
+
+  test("a reused refresh token: a warning naming the user and the client", async () => {
+    const user = await stack.user({ username: unique("mobile"), access: { tasks: "user" } });
+    const { tokens } = await signInTo(stack, await stack.session(user), "tasks-ios");
+    const refresh = () => backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token!, client_id: "tasks-ios" });
+    expect((await refresh()).status).toBe(200);
+    await stack.db`UPDATE refresh_tokens SET rotated_at = now() - interval '31 seconds' WHERE token_hash = ${sha256(tokens.refresh_token!)}`;
+    expect((await refresh()).status).toBe(400);
+    const title = `a reused refresh token ended a session family of ${user.id} (tasks-ios)`;
+    const push = await waitFor(() => stack.http.pushesOf(title)[0], "the push");
+    expect(JSON.parse(push.body)).toEqual({
+      id: expect.stringMatching(ALERT_ID),
+      kind: "refresh_token.reused",
+      severity: "warning",
+      title,
+      key: `refresh_token.reused:${user.id}`,
+      fields: { user: user.id, client: "tasks-ios" },
+      notify: true,
+    });
+  });
+
+  test("an event given up: an error naming the service, the attempts and the outbox row", async () => {
+    const iat = Math.floor(Date.now() / 1000) - 24 * 3600 - 60;
+    const claims = { iss: stack.issuer, aud: "wiki", iat, jti: newId("usr").replace("usr", "evt"), events: { "user.disabled": { sub: newId("usr") } } };
+    const token = `${b64u(JSON.stringify({ alg: "EdDSA", typ: "secevent+jwt", kid: "none" }))}.${b64u(JSON.stringify(claims))}.${b64u(sha256("unsigned"))}`;
+    stack.http.arranged.add(token);
+    stack.http.onEvent = (e) => (e.token === token ? 500 : 204);
+    try {
+      const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${token}) RETURNING id::int AS id`;
+      const title = "gave up delivering an event to wiki after 1 attempts";
+      const push = await waitFor(() => stack.http.pushesOf(title).find((p) => JSON.parse(p.body).fields.outbox_id === row.id), "the push", 8000);
+      expect(JSON.parse(push.body)).toEqual({
+        id: expect.stringMatching(ALERT_ID),
+        kind: "event.given_up",
+        severity: "error",
+        title,
+        key: "event.given_up:wiki",
+        fields: { service: "wiki", attempts: 1, outbox_id: row.id },
+        notify: true,
+      });
+    } finally {
+      stack.http.onEvent = () => 204;
+    }
+  });
+
+  test("an unhandled server error: an error under its key, naming the method, the route and the error", async () => {
+    const browser = stack.browser();
+    browser.cookies.set("__Host-auth", "a".repeat(43));
+    await stack.db.unsafe("ALTER TABLE sessions RENAME TO sessions_gone");
+    try {
+      expect((await browser.request("/v1/me")).status).toBe(500);
+    } finally {
+      await stack.db.unsafe("ALTER TABLE sessions_gone RENAME TO sessions");
+    }
+    const line = await waitFor(() => stack.logs.find((l) => /^GET v1\.me threw \w+$/.test(l)), "the log line");
+    const thrown = line.slice("GET v1.me threw ".length);
+    const push = await waitFor(() => stack.http.pushesOf(line)[0], "the push");
+    expect(JSON.parse(push.body)).toEqual({
+      id: expect.stringMatching(ALERT_ID),
+      kind: "request.failed",
+      severity: "error",
+      title: line,
+      key: `http:GET:v1.me:${thrown}`,
+      fields: { method: "GET", route: "v1.me", error: thrown },
+      notify: true,
+    });
+  });
+});

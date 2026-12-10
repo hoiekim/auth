@@ -1,5 +1,6 @@
 //! TLS for what the server connects to: Postgres, the SMTP server, and over
-//! HTTPS the alert webhook, event URLs and the breached-password range API.
+//! HTTPS the alert webhook, a monitor's events endpoint, event URLs and the
+//! breached-password range API.
 //! Trust is the bundled public roots, the host's own store (where
 //! `SSL_CERT_FILE` points, if set), and the PEM file `NODE_EXTRA_CA_CERTS`
 //! names: where a deployment adds a private CA.

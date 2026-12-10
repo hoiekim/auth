@@ -20,6 +20,7 @@ use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
 use url::Url;
 
+use crate::alerts::Alert;
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::http::{error_response, json as json_response, Request, Response, MAX_BODY_BYTES};
@@ -162,7 +163,8 @@ pub async fn handle(app: &App, router: &Router, req: Request, ip: Option<String>
                             Ok(Err(e)) => e.name(),
                             _ => "Panic",
                         };
-                        app.error(&format!("http:{method}:{name}:{thrown}"), &format!("{method} {name} threw {thrown}"));
+                        let alert = Alert::server_error("request.failed", format!("http:{method}:{name}:{thrown}"), format!("{method} {name} threw {thrown}"));
+                        app.error(alert.field("method", method.as_str()).field("route", name).field("error", thrown));
                         error_response(500, "server_error", "Internal error.", &[])
                     }
                 }
