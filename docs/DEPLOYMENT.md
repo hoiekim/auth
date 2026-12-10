@@ -313,10 +313,13 @@ other wrote.
    ```
 
    It first checks that Postgres has each foreign key hoie-database has, and
-   refuses, writing nothing, if it lacks one. It reads Postgres in one
-   read-only snapshot, writes every table, checks every table holds the same
-   rows on both sides, and only then writes `cutover.state`: each row's key
-   and the Postgres transaction that last wrote it.
+   that no row holds NULL in a column hoie-database requires (a Postgres made
+   by older code can allow one there), and refuses, writing nothing, naming
+   each column, if either fails. `sync` checks the same before it writes. It
+   reads Postgres in one read-only snapshot, writes every table, checks every
+   table holds the same rows on both sides, and only then writes
+   `cutover.state`: each row's key and the Postgres transaction that last
+   wrote it.
 4. Stop every copy of the server.
 5. Copy what changed since step 3, and check it:
 

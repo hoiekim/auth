@@ -31,10 +31,14 @@
 // points at its own table (users.owner_id) is written in a second pass. Each
 // value is read from Postgres in a form that keeps it exactly: timestamps to
 // the microsecond, bytea as hex, arrays and jsonb as JSON, inet as the bare
-// address the server now stores. Rows already in the target are left as they
-// are, so a mode-less run that stopped part way can be run again. Then it
-// checks every table: the same number of rows on both sides, and the same
-// rows, by a digest of their values that doesn't depend on their order.
+// address the server now stores. Before it copies anything, every mode
+// counts the rows that hold NULL in a column the target requires (a Postgres
+// made by older code can let a column be NULL that the schema doesn't), and
+// names each such column instead of failing on its first row part way
+// through. Rows already in the target are left as they are, so a mode-less
+// run that stopped part way can be run again. Then it checks every table: the
+// same number of rows on both sides, and the same rows, by a digest of their
+// values that doesn't depend on their order.
 //
 // `live` copies and checks the same way. Before it copies anything, it checks
 // that each foreign key of the target is one Postgres has too: the same
@@ -274,18 +278,24 @@ export function fingerprint(tables: Table[]): string {
   return createHash("sha256").update(JSON.stringify(canonical(shape))).digest("hex");
 }
 
-// What the source has that the target's schema doesn't, or lacks: either
-// would leave data behind or fail the copy, so nothing is copied.
-async function compareSchemas(source: Source, tables: Table[]): Promise<string[]> {
+// The columns of each of the source's tables, each with whether Postgres lets
+// it be NULL.
+async function sourceColumns(source: Source): Promise<Map<string, Map<string, boolean>>> {
   const rows = await source.query(
-    "SELECT c.table_name, c.column_name FROM information_schema.columns c JOIN information_schema.tables t USING (table_schema, table_name) WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE'",
+    "SELECT c.table_name, c.column_name, c.is_nullable FROM information_schema.columns c JOIN information_schema.tables t USING (table_schema, table_name) WHERE c.table_schema = current_schema() AND t.table_type = 'BASE TABLE'",
   );
-  const sourceColumns = new Map<string, Set<string>>();
+  const columns = new Map<string, Map<string, boolean>>();
   for (const r of rows) {
     const table = String(r.table_name);
-    if (!sourceColumns.has(table)) sourceColumns.set(table, new Set());
-    sourceColumns.get(table)!.add(String(r.column_name));
+    if (!columns.has(table)) columns.set(table, new Map());
+    columns.get(table)!.set(String(r.column_name), r.is_nullable === "YES");
   }
+  return columns;
+}
+
+// What the source has that the target's schema doesn't, or lacks: either
+// would leave data behind or fail the copy, so nothing is copied.
+function compareSchemas(sourceColumns: Map<string, Map<string, boolean>>, tables: Table[]): string[] {
   const problems: string[] = [];
   for (const name of [...sourceColumns.keys()].sort()) {
     if (!tables.some((t) => t.name === name) && !LEFT_BEHIND.includes(name)) problems.push(`the source has a table ${name} the target doesn't`);
@@ -297,7 +307,7 @@ async function compareSchemas(source: Source, tables: Table[]): Promise<string[]
       continue;
     }
     const want = new Set(table.columns.map((c) => c.name));
-    for (const c of [...have].sort()) if (!want.has(c)) problems.push(`the source has a column ${table.name}.${c} the target doesn't`);
+    for (const c of [...have.keys()].sort()) if (!want.has(c)) problems.push(`the source has a column ${table.name}.${c} the target doesn't`);
     for (const c of [...want].sort()) if (!have.has(c)) problems.push(`the source has no column ${table.name}.${c}`);
   }
   return problems;
@@ -324,10 +334,33 @@ async function missingForeignKeys(source: Source, tables: Table[]): Promise<stri
   );
 }
 
+// The rows that hold NULL in a column the target requires. A Postgres made
+// by older code can let a column be NULL that the schema it was later given
+// doesn't, and without this the copy would only find such a row when the
+// target refused it, part way through. Only the columns Postgres lets be NULL
+// are counted, and a list is left out: a NULL one is copied as an empty list
+// (see targetValue).
+async function missingValues(source: Source, sourceColumns: Map<string, Map<string, boolean>>, tables: Table[]): Promise<string[]> {
+  const problems: string[] = [];
+  for (const table of tables) {
+    const nullable = sourceColumns.get(table.name);
+    const required = table.columns.filter((c) => !c.nullable && c.type.kind !== "list" && nullable?.get(c.name) === true);
+    if (!required.length) continue;
+    const [counts] = await source.query(`SELECT ${required.map((c, i) => `count(*) FILTER (WHERE ${ident(c.name)} IS NULL)::text AS n${i}`).join(", ")} FROM ${ident(table.name)}`);
+    required.forEach((c, i) => {
+      const n = Number(counts?.[`n${i}`] ?? 0);
+      if (n > 0) problems.push(`the source has ${n} ${n === 1 ? "row" : "rows"} with no ${table.name}.${c.name}, which the target requires`);
+    });
+  }
+  return problems;
+}
+
 // Throws, naming each difference, unless Postgres's schema agrees with the
-// target's tables, and with their foreign keys when asked.
+// target's tables, and with their foreign keys when asked, and its rows hold
+// a value in every column the target requires.
 async function checkSchemas(source: Source, tables: Table[], foreignKeys: boolean): Promise<void> {
-  const problems = [...(await compareSchemas(source, tables)), ...(foreignKeys ? await missingForeignKeys(source, tables) : [])];
+  const columns = await sourceColumns(source);
+  const problems = [...compareSchemas(columns, tables), ...(foreignKeys ? await missingForeignKeys(source, tables) : []), ...(await missingValues(source, columns, tables))];
   if (problems.length) throw new Error(`the schemas differ, so nothing was copied:\n  - ${problems.join("\n  - ")}`);
 }
 

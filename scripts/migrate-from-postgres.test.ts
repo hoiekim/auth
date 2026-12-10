@@ -761,4 +761,71 @@ describe.skipIf(!enabled || !TEST_POSTGRES_URL)("a copy in two phases", () => {
       await c.close();
     }
   });
+
+  // The target's tables that hold rows: only the row its schema starts with
+  // when nothing was copied.
+  const filled = async (c: Cutover) =>
+    (await Promise.all((await c.stack.db.describe()).map(async (t) => [t.name, (await c.stack.db.query(Query.table(t.name))).length] as const))).filter(([, n]) => n > 0);
+
+  test("rows with NULL in a column the target requires stop live before it writes anything, each column named", async () => {
+    const c = await cutover();
+    try {
+      // A Postgres made by older code, looser than the schema it was given.
+      await c.pg.unsafe("ALTER TABLE users ALTER COLUMN name DROP NOT NULL, ALTER COLUMN kind DROP NOT NULL");
+      await c.pg.unsafe("UPDATE users SET name = NULL WHERE username IN ('user-1', 'user-2')");
+      await c.pg.unsafe("UPDATE users SET kind = NULL WHERE username = 'user-3'");
+      expect(await c.run("live", c.state)).toEqual({
+        code: 2,
+        lines: [],
+        errors: [
+          "the schemas differ, so nothing was copied:\n  - the source has 2 rows with no users.name, which the target requires\n  - the source has 1 row with no users.kind, which the target requires",
+        ],
+      });
+      expect(existsSync(c.state)).toBe(false);
+      expect(await filled(c)).toEqual([["services_revision", 1]]);
+      // So does the copy in one phase.
+      const io = output();
+      await expect(migrateFromPostgres({ query: async (sql) => (await c.pg.unsafe(sql)) as Record<string, unknown>[] }, c.stack.db, io)).rejects.toThrow(
+        "the source has 2 rows with no users.name, which the target requires",
+      );
+      expect(io.lines).toEqual([]);
+      expect(await filled(c)).toEqual([["services_revision", 1]]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("a NULL list in a column the target requires is copied as an empty list", async () => {
+    const c = await cutover();
+    try {
+      await c.pg.unsafe("ALTER TABLE sessions ALTER COLUMN amr DROP NOT NULL");
+      await c.pg.unsafe(`UPDATE sessions SET amr = NULL WHERE id = 'ses_${"1".padStart(26, "0")}'`);
+      const live = await c.run("live", c.state);
+      expect(live.errors).toEqual([]);
+      expect(live.code).toBe(0);
+      expect(await differences(c)).toEqual([]);
+      expect((await c.stack.row(Query.table("sessions").key([`ses_${"1".padStart(26, "0")}`])))!.amr).toEqual([]);
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("a NULL in a column the target requires that appears after live stops the sync before it writes", async () => {
+    const c = await cutover();
+    try {
+      expect((await c.run("live", c.state)).code).toBe(0);
+      await c.pg.unsafe("ALTER TABLE users ALTER COLUMN name DROP NOT NULL");
+      await c.pg.unsafe(`UPDATE users SET name = NULL WHERE id = '${user(1)}'`);
+      await c.pg.unsafe(`UPDATE users SET name = 'Changed' WHERE id = '${user(2)}'`);
+      expect(await c.run("sync", c.state)).toEqual({
+        code: 2,
+        lines: [],
+        errors: ["the schemas differ, so nothing was copied:\n  - the source has 1 row with no users.name, which the target requires"],
+      });
+      expect((await c.stack.row(Query.table("users").key([user(1)])))!.name).toBe("User 1");
+      expect((await c.stack.row(Query.table("users").key([user(2)])))!.name).toBe("User 2");
+    } finally {
+      await c.close();
+    }
+  });
 });
