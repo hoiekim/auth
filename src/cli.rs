@@ -1,7 +1,6 @@
 //! The break-glass CLI (docs/DESIGN.md §9.6), run inside a running auth
 //! container by whoever can reach it, so it works whichever copy is up. It
-//! needs no sign-in. Every action is audited as `host-cli` and posted to the
-//! alert webhook.
+//! needs no sign-in. Every action is audited as `host-cli` and alerted.
 
 use std::collections::HashMap;
 
@@ -9,7 +8,8 @@ use serde_json::{json, Value};
 use tokio::io::AsyncReadExt;
 
 use crate::access::{put_access, Grant};
-use crate::app::{post_alert, App};
+use crate::alerts::Alert;
+use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::clients::{retire_old_client_secrets, rotate_client_secret};
 use crate::emails::{activation_email, reset_email, security_notice};
@@ -177,10 +177,9 @@ impl Cli {
         }
     }
 
-    async fn alert(&self, text: &str) {
-        if let Some(url) = &self.app.config.alert_webhook_url {
-            post_alert(&self.app.http, url, &format!("auth (break-glass CLI): {text}"), |line| self.out(line)).await;
-        }
+    /// Awaited, so the alert has gone out, or failed, before the process ends.
+    async fn alert(&self, alert: Alert) {
+        self.app.alerts.send(alert, |line| self.out(line)).await;
     }
 
     async fn run(&self, args: &Args) -> std::result::Result<u8, Failure> {
@@ -239,7 +238,7 @@ impl Cli {
                     }
                 }
                 let with = if grants.is_empty() { String::new() } else { format!(" with {}", grants.iter().map(|(s, r)| format!("{}:{r}", s.name)).collect::<Vec<_>>().join(", ")) };
-                self.alert(&format!("created {username}{with}")).await;
+                self.alert(Alert::cli_action(ACTOR, "user.create", Some(&username), &format!("created {username}{with}"))).await;
                 Ok(0)
             }
 
@@ -258,7 +257,7 @@ impl Cli {
                 if let Some(email) = user.email.as_deref().filter(|e| !e.is_empty()) {
                     self.send(security_notice(email, &user.username, "two-factor authentication was cleared by an administrator", None), &user.username).await;
                 }
-                self.alert(&format!("cleared the MFA of {}", user.username)).await;
+                self.alert(Alert::cli_action(ACTOR, "mfa.cleared", Some(&user.username), &format!("cleared the MFA of {}", user.username))).await;
                 Ok(0)
             }
 
@@ -268,7 +267,7 @@ impl Cli {
                 let work = set_disabled(tx.q(), app, &user, verb == "disable", Some(ACTOR), None).await;
                 tx.finish(work).await?;
                 self.out(&format!("{verb}d {}", user.username));
-                self.alert(&format!("{verb}d {}", user.username)).await;
+                self.alert(Alert::cli_action(ACTOR, &format!("user.{verb}"), Some(&user.username), &format!("{verb}d {}", user.username))).await;
                 Ok(0)
             }
 
@@ -293,7 +292,7 @@ impl Cli {
                     Some(email) if !args.has("print-link") => self.send(reset_email(issuer, &email, &token), &user.username).await,
                     _ => self.out(&format!("reset link (works once, 30 minutes): {issuer}/reset/confirm?token={token}")),
                 }
-                self.alert(&format!("made a reset link for {}", user.username)).await;
+                self.alert(Alert::cli_action(ACTOR, "reset.sent", Some(&user.username), &format!("made a reset link for {}", user.username))).await;
                 Ok(0)
             }
 
@@ -314,7 +313,7 @@ impl Cli {
                     .await;
                     let secret = tx.finish(work).await?;
                     self.out(&secret);
-                    self.alert(&format!("made a new secret for the client {}", client.id)).await;
+                    self.alert(Alert::cli_action(ACTOR, "client.secret", Some(&client.id), &format!("made a new secret for the client {}", client.id))).await;
                 } else {
                     let work = async {
                         lock_client(tx.q(), &service, &client).await?;
@@ -325,7 +324,7 @@ impl Cli {
                     .await;
                     let retired = tx.finish(work).await?;
                     self.out(&format!("retired {retired} old secret(s) of {}", client.id));
-                    self.alert(&format!("retired the old secrets of the client {}", client.id)).await;
+                    self.alert(Alert::cli_action(ACTOR, "client.secret_retire", Some(&client.id), &format!("retired the old secrets of the client {}", client.id))).await;
                 }
                 Ok(0)
             }
@@ -358,7 +357,8 @@ impl Cli {
                 let rewritten: usize = results.iter().map(|r| r.rewritten).sum();
                 audit(app.db(), Audit::new(Some(ACTOR), "encryption.reencrypt").detail(json!({ "version": version, "rewritten": rewritten, "failed": failed.len() }))).await?;
                 let unreadable = if failed.is_empty() { String::new() } else { format!("; {} unreadable", failed.len()) };
-                self.alert(&format!("re-encrypted {rewritten} values under key v{version}{unreadable}")).await;
+                let alert = Alert::cli_action(ACTOR, "encryption.reencrypt", None, &format!("re-encrypted {rewritten} values under key v{version}{unreadable}"));
+                self.alert(alert.field("version", version).field("rewritten", rewritten).field("unreadable", failed.len())).await;
                 Ok(if failed.is_empty() { 0 } else { 1 })
             }
 
@@ -392,9 +392,9 @@ impl Cli {
                     self.out("every line passed; nothing written (--dry-run)");
                     return Ok(0);
                 }
-                let what = if what == "users" { "users" } else { "API keys" };
+                let (action, what) = if what == "users" { ("user.import", "users") } else { ("api_key.import", "API keys") };
                 self.out(&format!("imported {count} {what}"));
-                self.alert(&format!("imported {count} {what}")).await;
+                self.alert(Alert::cli_action(ACTOR, action, None, &format!("imported {count} {what}")).field("count", count)).await;
                 Ok(0)
             }
 
@@ -461,8 +461,9 @@ pub async fn main(argv: &[String]) -> u8 {
             1
         }
     };
-    // Alerts a command's changes raised go out before the process ends; each
-    // gives up after five seconds.
+    // Alerts a command's changes raised go out before the process ends: a
+    // push to the monitor gives up after two tries of five seconds, and the
+    // webhook after five seconds.
     app.drain_alerts().await;
     app.client.close();
     code

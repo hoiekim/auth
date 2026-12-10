@@ -11,6 +11,7 @@ use hoie_database_client::{col, count, max, min, now, val, Bound, Delete, Expr, 
 use serde_json::{json, Value};
 
 use crate::access::{access_json, delete_access, put_access, role_of, AccessRow, Grant, ACCESS_COLUMNS};
+use crate::alerts::Alert;
 use crate::app::App;
 use crate::audit::{audit, client_actor, Audit};
 use crate::clients::{authenticate_client, retire_old_client_secrets, rotate_client_secret};
@@ -173,11 +174,13 @@ async fn user_or_404(app: &App, id: &str) -> Result<UserRow> {
     user.ok_or_else(|| http(404, "not_found", "No such user."))
 }
 
-// Every admin action is alerted (§9.5), once it has committed.
-fn admin_alert(app: &App, tx: &Tx, c: &Caller, text: String) {
+// Every admin action is alerted (§9.5), once it has committed: `action` as
+// the audit log names it, `target` what it changed, and `said` the rest of
+// the sentence after the admin's name.
+fn admin_alert(app: &App, tx: &Tx, c: &Caller, action: &str, target: Option<&str>, said: String) {
     if let Caller::User { session, .. } = c {
-        let (app, text) = (app.clone(), format!("auth: {} {text}", session.username));
-        tx.after(move || app.alert(text));
+        let (app, alert) = (app.clone(), Alert::admin_action(&session.username, action, target, &said));
+        tx.after(move || app.alert(alert));
     }
 }
 
@@ -632,7 +635,7 @@ async fn create_credential_route(ctx: Ctx, kind: Kind) -> Result<Response> {
         let change = if kind == Kind::AppPassword { "an app password was created" } else { "an API key was created" };
         notify(app, &tx, o.notify_email.as_deref(), &o.notify_username, change, Some(&format!("For {}: {}", service.name, row.name)));
         if let Some((admin, bot)) = &o.admin {
-            admin_alert(app, &tx, admin, format!("made an {} for the bot {bot} on {}", label(kind), service.name));
+            admin_alert(app, &tx, admin, &format!("{}.create", kind.as_str()), Some(bot), format!("made an {} for the bot {bot} on {}", label(kind), service.name));
         }
         Ok((row, secret))
     }
@@ -650,7 +653,7 @@ async fn revoke_credential_route(ctx: Ctx, kind: Kind) -> Result<Response> {
     let work = async {
         let done = revoke_credential(tx.q(), app, &o.user_id, kind, ctx.param("id"), &o.actor, ctx.ip()).await?;
         if let (true, Some((admin, bot))) = (done, &o.admin) {
-            admin_alert(app, &tx, admin, format!("revoked an {} of the bot {bot}", label(kind)));
+            admin_alert(app, &tx, admin, &format!("{}.revoke", kind.as_str()), Some(bot), format!("revoked an {} of the bot {bot}", label(kind)));
         }
         Ok(done)
     }
@@ -795,7 +798,7 @@ pub async fn create_user(ctx: Ctx) -> Result<Response> {
         let new = NewUser { username: &username, name: &name, email: email.as_deref(), email_verified: false, kind, owner_id: owner_id.as_deref(), password_hash: None };
         let id = insert_user(q, &new).await?;
         audit(q, Audit::new(Some(&session.user_id), "user.create").user(Some(&id)).ip(ctx.ip()).detail(json!({ "username": username, "kind": kind }))).await?;
-        admin_alert(app, &tx, &c, format!("created the {kind} {username}"));
+        admin_alert(app, &tx, &c, "user.create", Some(&username), format!("created the {kind} {username}"));
         if let Some(email) = &email {
             let token = issue_token(q, Purpose::Activate, &id, Some(email)).await?;
             let (mailing, message) = (app.clone(), activation_email(&app.config.issuer, email, &username, &token));
@@ -882,11 +885,12 @@ pub async fn patch_user(ctx: Ctx) -> Result<Response> {
         }
         if !fields.is_empty() {
             audit(q, Audit::new(Some(&session.user_id), "user.update").user(Some(&user.id)).ip(ctx.ip()).detail(json!({ "fields": fields }))).await?;
-            admin_alert(app, &tx, &c, format!("changed the {} of {}", fields.join(", "), user.username));
+            admin_alert(app, &tx, &c, "user.update", Some(&user.username), format!("changed the {} of {}", fields.join(", "), user.username));
         }
         if let Some(disabled) = disabled {
             set_disabled(q, app, &user, disabled, Some(&session.user_id), ctx.ip()).await?;
-            admin_alert(app, &tx, &c, format!("{} {}", if disabled { "disabled" } else { "enabled" }, user.username));
+            let (action, verb) = if disabled { ("user.disable", "disabled") } else { ("user.enable", "enabled") };
+            admin_alert(app, &tx, &c, action, Some(&user.username), format!("{verb} {}", user.username));
         }
         Ok(())
     }
@@ -903,7 +907,7 @@ pub async fn delete_user_route(ctx: Ctx) -> Result<Response> {
     let tx = app.begin().await?;
     let work = async {
         delete_user(tx.q(), app, &user, Some(&session.user_id), ctx.ip()).await?;
-        admin_alert(app, &tx, &c, format!("deleted {}", user.username));
+        admin_alert(app, &tx, &c, "user.delete", Some(&user.username), format!("deleted {}", user.username));
         Ok(())
     }
     .await;
@@ -923,7 +927,7 @@ pub async fn put_user_access(ctx: Ctx) -> Result<Response> {
     let work = async {
         let row = put_access(&tx, app, &Grant { user_id: &user.id, service: &service, role, actor: &actor, ip: ctx.ip(), reason: None, never_lower: false }).await?;
         if service.name != AUTH_SERVICE {
-            admin_alert(app, &tx, &c, format!("set {}'s role on {} to {}", user.username, service.name, row.role));
+            admin_alert(app, &tx, &c, "access.put", Some(&user.username), format!("set {}'s role on {} to {}", user.username, service.name, row.role));
         }
         Ok(row)
     }
@@ -941,7 +945,7 @@ pub async fn delete_user_access(ctx: Ctx) -> Result<Response> {
     let work = async {
         let done = delete_access(&tx, app, &user.id, &service, &actor, ctx.ip()).await?;
         if done && service.name != AUTH_SERVICE {
-            admin_alert(app, &tx, &c, format!("removed {}'s role on {}", user.username, service.name));
+            admin_alert(app, &tx, &c, "access.delete", Some(&user.username), format!("removed {}'s role on {}", user.username, service.name));
         }
         Ok(done)
     }
@@ -990,7 +994,7 @@ pub async fn delete_user_sessions(ctx: Ctx) -> Result<Response> {
     let work = async {
         end_user_sessions(tx.q(), app, &user.id, None).await?;
         audit(tx.q(), Audit::new(Some(&session.user_id), "session.end_all").user(Some(&user.id)).ip(ctx.ip())).await?;
-        admin_alert(app, &tx, &c, format!("signed {} out everywhere", user.username));
+        admin_alert(app, &tx, &c, "session.end_all", Some(&user.username), format!("signed {} out everywhere", user.username));
         Ok(())
     }
     .await;
@@ -1032,8 +1036,10 @@ pub async fn reset_user(ctx: Ctx) -> Result<Response> {
             let (mailing, message) = (app.clone(), reset_email(&app.config.issuer, email, &token));
             tx.after(move || mailing.mail(message));
         }
-        let did: Vec<String> = [clear_mfa.then_some("cleared the MFA of"), send_link.then_some("sent a reset link to")].into_iter().flatten().map(|a| format!("{a} {}", user.username)).collect();
-        admin_alert(app, &tx, &c, did.join(" and "));
+        let done: Vec<(&str, &str)> = [clear_mfa.then_some(("mfa.cleared", "cleared the MFA of")), send_link.then_some(("reset.sent", "sent a reset link to"))].into_iter().flatten().collect();
+        let actions: Vec<&str> = done.iter().map(|(action, _)| *action).collect();
+        let did: Vec<String> = done.iter().map(|(_, did)| format!("{did} {}", user.username)).collect();
+        admin_alert(app, &tx, &c, &actions.join(","), Some(&user.username), did.join(" and "));
         Ok(())
     }
     .await;
@@ -1063,7 +1069,7 @@ pub async fn post_invite(ctx: Ctx) -> Result<Response> {
     let tx = app.begin().await?;
     let work = async {
         let invite = create_invite(&tx, app, &email, &service, role, &actor, ctx.ip()).await?;
-        admin_alert(app, &tx, &c, format!("invited someone to {} as {}", service.name, invite.role));
+        admin_alert(app, &tx, &c, "invite.create", Some(&service.name), format!("invited someone to {} as {}", service.name, invite.role));
         Ok(invite)
     }
     .await;
@@ -1130,7 +1136,7 @@ pub async fn delete_invite(ctx: Ctx) -> Result<Response> {
         let Some(row) = rows.first() else { return Ok(false) };
         let of = row.text("service")?;
         audit(tx.q(), Audit::new(Some(&actor), "invite.delete").ip(ctx.ip()).detail(json!({ "id": id, "service": of }))).await?;
-        admin_alert(app, &tx, &c, format!("withdrew an invitation to {of}"));
+        admin_alert(app, &tx, &c, "invite.delete", Some(&of), format!("withdrew an invitation to {of}"));
         Ok(true)
     }
     .await;
@@ -1213,7 +1219,7 @@ pub async fn post_service(ctx: Ctx) -> Result<Response> {
         audit(tx.q(), Audit::new(Some(&actor), "service.create").ip(ctx.ip()).detail(json!({ "service": service.name, "clients": clients, "held": held }))).await?;
         let uris: Vec<String> = service.clients.iter().flat_map(|cl| cl.redirect_uris.iter().chain(cl.post_logout_redirect_uris.iter())).cloned().collect();
         let as_held = if held { " as a held copy of the services file's" } else { "" };
-        admin_alert(app, &tx, &c, format!("registered the service {}{as_held}, with the redirect URIs {}", service.name, uri_list(&uris)));
+        admin_alert(app, &tx, &c, "service.create", Some(&service.name), format!("registered the service {}{as_held}, with the redirect URIs {}", service.name, uri_list(&uris)));
         Ok(held)
     }
     .await;
@@ -1264,7 +1270,7 @@ pub async fn put_service(ctx: Ctx) -> Result<Response> {
         let detail = json!({ "service": name, "fields": change.fields, "added_clients": change.added_clients, "removed_clients": change.removed_clients });
         audit(tx.q(), Audit::new(Some(&actor), "service.update").ip(ctx.ip()).detail(detail)).await?;
         let added = if change.added_uris.is_empty() { String::new() } else { format!("; added the redirect URIs {}", uri_list(&change.added_uris)) };
-        admin_alert(app, &tx, &c, format!("changed the {} of the service {name}{added}", change.fields.join(", ")));
+        admin_alert(app, &tx, &c, "service.update", Some(name), format!("changed the {} of the service {name}{added}", change.fields.join(", ")));
         Ok(())
     }
     .await;
@@ -1283,7 +1289,7 @@ pub async fn delete_service(ctx: Ctx) -> Result<Response> {
         let held = remove_service(tx.q(), &app.services, name).await?;
         audit(tx.q(), Audit::new(Some(&actor), "service.delete").ip(ctx.ip()).detail(json!({ "service": name, "held": held }))).await?;
         let what = if held { format!("deleted the held copy of the service {name}") } else { format!("deleted the service {name}, with every role, invitation and credential on it") };
-        admin_alert(app, &tx, &c, what);
+        admin_alert(app, &tx, &c, "service.delete", Some(name), what);
         Ok(())
     }
     .await;
@@ -1317,7 +1323,7 @@ pub async fn post_client_secret(ctx: Ctx) -> Result<Response> {
         lock_client(tx.q(), &service, &client).await?;
         let secret = rotate_client_secret(tx.q(), &client.id).await?;
         audit(tx.q(), Audit::new(Some(&actor), "client.secret").ip(ctx.ip()).detail(json!({ "client": client.id }))).await?;
-        admin_alert(app, &tx, &c, format!("made a new secret for the client {}", client.id));
+        admin_alert(app, &tx, &c, "client.secret", Some(&client.id), format!("made a new secret for the client {}", client.id));
         Ok(secret)
     }
     .await;
@@ -1336,7 +1342,7 @@ pub async fn retire_old_secrets(ctx: Ctx) -> Result<Response> {
         let retired = retire_old_client_secrets(tx.q(), &client.id).await?;
         audit(tx.q(), Audit::new(Some(&actor), "client.secret_retire").ip(ctx.ip()).detail(json!({ "client": client.id, "retired": retired }))).await?;
         if retired > 0 {
-            admin_alert(app, &tx, &c, format!("retired the old secrets of the client {}", client.id));
+            admin_alert(app, &tx, &c, "client.secret_retire", Some(&client.id), format!("retired the old secrets of the client {}", client.id));
         }
         Ok(retired)
     }

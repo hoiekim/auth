@@ -2,6 +2,7 @@
 //! server, `auth cli <command>` is the break-glass CLI.
 
 mod access;
+mod alerts;
 mod api;
 mod app;
 mod audit;

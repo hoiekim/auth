@@ -4,6 +4,7 @@
 use hoie_database_client::{col, now, val, Delete, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
+use crate::alerts::Alert;
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::db::texts;
@@ -464,7 +465,7 @@ pub async fn post_reset(ctx: Ctx) -> Result<Response> {
     let (sending, ip) = (app.clone(), ctx.ip.clone());
     tokio::spawn(async move {
         if let Err(e) = send_reset_link(&sending, &login, ip.as_deref()).await {
-            sending.error(&format!("reset:{}", e.name()), &format!("reset link failed: {}", e.name()));
+            sending.error(Alert::server_error("reset_link.failed", format!("reset:{}", e.name()), format!("reset link failed: {}", e.name())).field("error", e.name()));
         }
     });
     Ok(reset_request_page(app, &ctx.req, Some(sent), 200))

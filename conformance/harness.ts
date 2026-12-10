@@ -436,6 +436,10 @@ export const SMTP_SERVER = "the SMTP server";
 export const RANGE_API = "the range API";
 export const EVENTS_URL = "an app's events_url";
 export const ALERT_WEBHOOK = "the alert webhook";
+export const MONITOR = "the monitor's events endpoint";
+
+// The token the monitor's fake knows the deployment by.
+export const MONITOR_TOKEN = "m0nitor-t0ken-abc123";
 
 // An SMTP server on a loopback port that keeps what it is sent. It holds the
 // client to the order a real one enforces (RFC 5321 §4.1.4, RFC 4954): EHLO
@@ -656,6 +660,87 @@ export function refusedAlert(method: string, path: string, contentType: string |
   return refusal.answer;
 }
 
+// One request to the monitor's events endpoint, as it arrived.
+export interface MonitorPush {
+  method: string;
+  authorization: string | null;
+  contentType: string | null;
+  body: string;
+  // Date.now() when it arrived.
+  at: number;
+}
+
+// What a monitor refuses in one pushed event (src/alerts.rs pushes the shape
+// it reads), in the words of its 400; null when it takes it. Text past its
+// length is cut, not refused.
+function monitorEventProblem(value: unknown): string | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "an event is a JSON object";
+  const e = value as Record<string, unknown>;
+  const wrong = (name: string) => e[name] !== undefined && e[name] !== null && typeof e[name] !== "string";
+  const given = (name: string) => (typeof e[name] === "string" ? (e[name] as string) : null);
+  if (wrong("kind")) return "kind must be a string";
+  const kind = given("kind");
+  if (kind === null) return "kind is required";
+  if (kind.length > 64 || !/^[a-z0-9][a-z0-9_.-]*$/.test(kind)) return "kind must be 1-64 of a-z, 0-9, _ . - starting with a letter or digit";
+  if (wrong("severity")) return "severity must be a string";
+  const severity = given("severity");
+  if (severity === null) return "severity is required";
+  if (!["info", "warning", "error"].includes(severity)) return "severity must be info, warning or error";
+  if (wrong("title")) return "title must be a string";
+  if ((given("title") ?? "").trim() === "") return "title is required";
+  for (const name of ["detail", "key"]) if (wrong(name)) return `${name} must be a string`;
+  if (e.notify !== undefined && e.notify !== null && typeof e.notify !== "boolean") return "notify must be true or false";
+  if (wrong("id")) return "id must be a string";
+  const id = given("id");
+  if (id !== null && (id === "" || Buffer.byteLength(id) > 128)) return "id must be 1-128 bytes";
+  if (e.fields !== undefined && e.fields !== null) {
+    if (typeof e.fields !== "object" || Array.isArray(e.fields)) return "fields must be an object";
+    const entries = Object.entries(e.fields);
+    if (entries.length > 20) return "fields may hold at most 20 values";
+    for (const [name, v] of entries) {
+      if (name === "" || name.length > 64) return "a field's name must be 1-64 characters";
+      if (v !== null && !["string", "number", "boolean"].includes(typeof v)) return `fields.${name} must be a string, number, boolean or null`;
+    }
+  }
+  return null;
+}
+
+// What a monitor's POST /events refuses a push for, in its order: the
+// bearer token it knows the source by, the size, then the body, one event
+// or a list of 1 to 50. Its status and {"error"}, or null.
+function monitorRefusal(p: MonitorPush, token: string): { problem: string; status: number; error: string } | null {
+  const refused = (status: number, error: string, problem = error) => ({ problem, status, error });
+  // Anything but a POST is the dashboard's, behind its sign-in.
+  if (p.method !== "POST") return refused(401, "Unauthorized", `a push is a POST, not ${p.method}`);
+  const sent = /^bearer\s+(.+)$/is.exec(p.authorization ?? "")?.[1];
+  if (sent !== token) return refused(401, "Unauthorized", "the bearer token is not the one the monitor knows the source by");
+  if (Buffer.byteLength(p.body) > 64 * 1024) return refused(413, "the body is over 64 KiB");
+  let body: unknown;
+  try {
+    body = JSON.parse(p.body);
+  } catch {
+    return refused(400, "the body is not JSON");
+  }
+  const items = Array.isArray(body) ? body : [body];
+  if (Array.isArray(body) && items.length === 0) return refused(400, "the list holds no event");
+  if (items.length > 50) return refused(400, "a push holds at most 50 events");
+  for (const [i, item] of items.entries()) {
+    const problem = monitorEventProblem(item);
+    if (problem) return refused(400, items.length > 1 ? `event ${i}: ${problem}` : problem);
+  }
+  return null;
+}
+
+// The events one push carried, as a list; none when its body isn't JSON.
+export function pushedEvents(p: MonitorPush): Record<string, unknown>[] {
+  try {
+    const body = JSON.parse(p.body) as unknown;
+    return (Array.isArray(body) ? body : [body]).filter((e): e is Record<string, unknown> => !!e && typeof e === "object");
+  } catch {
+    return [];
+  }
+}
+
 // What client/auth-client.ts requires of an event's payload, by type
 // (EVENT_FIELDS): an app built on it refuses an event without them.
 const EVENT_FIELDS: Record<string, string[]> = {
@@ -668,12 +753,17 @@ const EVENT_FIELDS: Record<string, string[]> = {
 };
 
 // What the deployment's other HTTP endpoints receive: each service's
-// events_url, the alert webhook, and the breached-password range API. Each
+// events_url, the alert webhook, a monitor's events endpoint, and the
+// breached-password range API. Each
 // checks every request the way the real one does (contract.ts): a request it
 // would refuse gets its error, and is a violation that fails the test.
 export class HttpSink {
   readonly events: ReceivedEvent[] = [];
   readonly alerts: string[] = [];
+  // Every push to the monitor, refused ones included.
+  readonly pushes: MonitorPush[] = [];
+  // The event ids the monitor has taken: a push of one again is a duplicate.
+  readonly #pushedIds = new Set<string>();
   // Passwords the range API reports as breached.
   readonly breached = new Set<string>(["password1234"]);
   // Every request to the range API: the path asked and its Add-Padding header.
@@ -688,6 +778,9 @@ export class HttpSink {
   // What a service's events_url answers: a status, or a Response. 204 by default.
   onEvent: (e: ReceivedEvent) => number | Response | Promise<number | Response> = () => 204;
   onAlert: (text: string) => number | Response | Promise<number | Response> = () => 200;
+  // What the monitor answers a push it would take, in place of its 202; null
+  // for the 202.
+  onPush: (p: MonitorPush) => number | Response | null | Promise<number | Response | null> = () => null;
   // In place of the range API's usual answer.
   onRange: ((prefix: string) => Response | Promise<Response>) | null = null;
   #server: ReturnType<typeof Bun.serve>;
@@ -737,6 +830,18 @@ export class HttpSink {
           const text = (JSON.parse(body) as { text: string }).text;
           this.alerts.push(text);
           return answer(await this.onAlert(text));
+        }
+        if (url.pathname === "/monitor/events") {
+          const push: MonitorPush = { method: req.method, authorization: req.headers.get("Authorization"), contentType: req.headers.get("Content-Type"), body: await req.text(), at: Date.now() };
+          this.pushes.push(push);
+          const refusal = monitorRefusal(push, MONITOR_TOKEN);
+          if (refusal) return refuse(MONITOR, [refusal.problem], Response.json({ error: refusal.error }, { status: refusal.status }));
+          const scripted = await this.onPush(push);
+          if (scripted !== null) return answer(scripted);
+          const ids = pushedEvents(push).map((e) => e.id as unknown);
+          const fresh = ids.filter((id) => typeof id !== "string" || !this.#pushedIds.has(id));
+          for (const id of ids) if (typeof id === "string") this.#pushedIds.add(id);
+          return Response.json({ accepted: fresh.length, duplicates: ids.length - fresh.length }, { status: 202 });
         }
         if (url.pathname.startsWith("/range/")) {
           const prefix = url.pathname.slice("/range/".length);
@@ -798,6 +903,15 @@ export class HttpSink {
 
   eventsUrl(service: string): string {
     return `${this.url}/events/${service}`;
+  }
+
+  get monitorUrl(): string {
+    return `${this.url}/monitor/events`;
+  }
+
+  // The pushes to the monitor that carried an event with this title.
+  pushesOf(title: string): MonitorPush[] {
+    return this.pushes.filter((p) => pushedEvents(p).some((e) => e.title === title));
   }
 
   async close(): Promise<void> {

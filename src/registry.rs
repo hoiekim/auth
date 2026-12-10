@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use hoie_database_client::{call, col, count, now, Client as Database, Delete, Func, Insert, KeyRange, Query, Row, Update};
 use serde_json::{json, Value};
 
+use crate::alerts::{Alert, Severity};
 use crate::app::{log_line, App};
 use crate::audit::{audit, Audit};
 use crate::db::{texts, Columns, Q};
@@ -446,7 +447,12 @@ pub async fn note_held(app: &App) -> Result<Vec<String>> {
             let (app, name) = (app.clone(), s.name.clone());
             tx.after(move || {
                 let listed = if uris.is_empty() { "none".to_string() } else { uris.join(", ") };
-                app.alert(format!("auth: the held copy of the service {name} took effect, the services file no longer declaring it; redirect URIs: {listed}"));
+                let alert = Alert::new(
+                    "service.held_copy_in_effect",
+                    Severity::Warning,
+                    format!("the held copy of the service {name} took effect, the services file no longer declaring it; redirect URIs: {listed}"),
+                );
+                app.alert(alert.key(format!("service.held_copy_in_effect:{name}")).field("service", name.as_str()));
             });
             reported.push(s.name.clone());
         }

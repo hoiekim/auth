@@ -1,10 +1,10 @@
 // Contract violations: requests the server made to a fake of an outside
 // service (the breached-password range API, an app's events_url, the alert
-// webhook, the SMTP server) that the real service would refuse. Each fake in
-// harness.ts checks every request the way its real counterpart does, answers
-// a violating one with that counterpart's error, and records it here;
-// preload.ts fails the test that was running when any is left over, even if
-// the server coped with the error.
+// webhook, a monitor's events endpoint, the SMTP server) that the real
+// service would refuse. Each fake in harness.ts checks every request the way
+// its real counterpart does, answers a violating one with that counterpart's
+// error, and records it here; preload.ts fails the test that was running
+// when any is left over, even if the server coped with the error.
 //
 // A test that makes the server send such a request on purpose says so first,
 // with `expectViolation`.

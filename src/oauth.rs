@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use url::Url;
 
 use crate::access::{role_at_sign_in, role_of};
+use crate::alerts::{Alert, Severity};
 use crate::app::App;
 use crate::audit::{audit, client_actor, Audit};
 use crate::clients::authenticate_client;
@@ -493,8 +494,9 @@ async fn refresh_grant(app: &App, client: &Client, service: &Service, form: &Par
                     .await?;
                 emit_session_ended(q, app, &family_id).await?;
                 audit(q, Audit::new(None, "refresh.reuse").user(Some(&user_id)).detail(json!({ "client": client.id }))).await?;
-                let (alerting, text) = (app.clone(), format!("auth: a reused refresh token ended a session family of {user_id} ({})", client.id));
-                tx.after(move || alerting.alert(text));
+                let alert = Alert::new("refresh_token.reused", Severity::Warning, format!("a reused refresh token ended a session family of {user_id} ({})", client.id));
+                let (alerting, alert) = (app.clone(), alert.key(format!("refresh_token.reused:{user_id}")).field("user", user_id.as_str()).field("client", client.id.as_str()));
+                tx.after(move || alerting.alert(alert));
                 return Ok(Some(Refreshed::Reused));
             }
             rt.texts("amr")?
