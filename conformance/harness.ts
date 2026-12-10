@@ -653,6 +653,32 @@ export interface MonitorPush {
   at: number;
 }
 
+// A threshold's window units, in seconds.
+const THRESHOLD_UNITS: Record<string, number> = { s: 1, m: 60, h: 3600, d: 86_400 };
+
+// What a monitor refuses in an event's threshold, in the words of its 400;
+// null when it reads it. `>0` alarms on every event, and `>N/<window>` once
+// more than N (at most 100,000) of the event's key came within the window, a
+// whole number of s, m, h or d from 1s to 7d; `>N` over 0 needs the window.
+function thresholdProblem(threshold: string): string | null {
+  const shape = 'threshold must be ">0", or ">N/<window>" such as ">20/1h"';
+  const digits = (s: string) => /^\d{1,7}$/.test(s);
+  if (!threshold.startsWith(">")) return shape;
+  const rest = threshold.slice(1);
+  const slash = rest.indexOf("/");
+  const [overText, window] = slash < 0 ? [rest, null] : [rest.slice(0, slash), rest.slice(slash + 1)];
+  if (!digits(overText)) return shape;
+  const over = Number(overText);
+  if (over > 100_000) return "a threshold's N is at most 100000";
+  if (window === null) return over > 0 ? `a threshold over 0 needs a window: ">${over}/1h" alarms once more than ${over} come within an hour` : null;
+  const unit = THRESHOLD_UNITS[window.slice(-1)];
+  const count = window.slice(0, -1);
+  if (unit === undefined || !digits(count)) return shape;
+  const seconds = Number(count) * unit;
+  if (seconds < 1 || seconds > 7 * 86_400) return "a threshold's window is 1s to 7d";
+  return null;
+}
+
 // What a monitor refuses in one pushed event (src/alerts.rs pushes the shape
 // it reads), in the words of its 400; null when it takes it. Text past its
 // length is cut, not refused.
@@ -672,7 +698,15 @@ function monitorEventProblem(value: unknown): string | null {
   if (wrong("title")) return "title must be a string";
   if ((given("title") ?? "").trim() === "") return "title is required";
   for (const name of ["detail", "key"]) if (wrong(name)) return `${name} must be a string`;
-  if (e.notify !== undefined && e.notify !== null && typeof e.notify !== "boolean") return "notify must be true or false";
+  // What `threshold` replaced: refused even when null, so an app still
+  // sending it posts its alarm itself rather than have it kept without one.
+  if (Object.hasOwn(e, "notify")) return 'notify is no longer read: send threshold ">0" to alarm on every event';
+  if (wrong("threshold")) return "threshold must be a string";
+  const threshold = given("threshold");
+  if (threshold !== null) {
+    const problem = thresholdProblem(threshold);
+    if (problem) return problem;
+  }
   if (wrong("id")) return "id must be a string";
   const id = given("id");
   if (id !== null && (id === "" || Buffer.byteLength(id) > 128)) return "id must be 1-128 bytes";

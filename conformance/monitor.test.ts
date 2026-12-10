@@ -59,7 +59,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
     title: `${admin.user.username} disabled ${user.username}`,
     key: `admin:user.disable:${user.username}`,
     fields: { admin: admin.user.username, action: "user.disable", target: user.username },
-    notify: true,
+    threshold: ">0",
   });
   const monitorLines = (copy: ServerProcess) => copy.logs.filter((l) => l.startsWith("monitor push"));
 
@@ -97,6 +97,40 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
     const b = await waitFor(() => stack.http.pushesOf(second.title)[0], "the second push");
     await copy.stop();
     expect(JSON.parse(a.body).id).not.toBe(JSON.parse(b.body).id);
+  });
+
+  // The fake reads an event as the monitor does: `notify`, which `threshold`
+  // replaced, is refused whole, and so is a threshold the monitor can't read.
+  test("the monitor's fake refuses notify, and a threshold the monitor can't read, with the monitor's 400", async () => {
+    expectViolation(MONITOR, /notify is no longer read/);
+    expectViolation(MONITOR, /threshold must be|a threshold/);
+    const push = async (event: Record<string, unknown>) => {
+      const res = await fetch(stack.http.monitorUrl, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${MONITOR_TOKEN}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ kind: "fake.check", severity: "error", title: unique("fake"), ...event }),
+      });
+      return [res.status, ((await res.json()) as { error?: string }).error] as const;
+    };
+    const notify = 'notify is no longer read: send threshold ">0" to alarm on every event';
+    expect(await push({ notify: true })).toEqual([400, notify]);
+    expect(await push({ notify: null, threshold: ">0" })).toEqual([400, notify]);
+    const shape = 'threshold must be ">0", or ">N/<window>" such as ">20/1h"';
+    for (const [threshold, error] of [
+      [">5", 'a threshold over 0 needs a window: ">5/1h" alarms once more than 5 come within an hour'],
+      [">100001/1h", "a threshold's N is at most 100000"],
+      [">20/8d", "a threshold's window is 1s to 7d"],
+      [">20/0s", "a threshold's window is 1s to 7d"],
+      ["20/1h", shape],
+      [">20/1w", shape],
+      [">12345678/1h", shape],
+      [5, "threshold must be a string"],
+    ] as const) {
+      expect([threshold, await push({ threshold })]).toEqual([threshold, [400, error]]);
+    }
+    for (const threshold of [">0", ">0/1h", ">20/1h", ">100000/7d", null]) {
+      expect([threshold, (await push({ threshold }))[0]]).toEqual([threshold, 202]);
+    }
   });
 
   describe("the webhook as the fallback", () => {
@@ -186,10 +220,11 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
     });
   });
 
-  // A monitor answers a 429 only to a push with no event that notifies, and
-  // every alert auth raises notifies (it answers those a 503); auth handles
-  // one all the same. The Rust tests cover an alert that doesn't notify.
-  test("a 429 holds pushes back for its Retry-After, and the alerts meanwhile, which notify, go to the webhook instead", async () => {
+  // A monitor answers a 429 only to a push with no event whose threshold is
+  // ">0", and every alert auth raises has that one (it answers those a 503);
+  // auth handles one all the same. The Rust tests cover an alert with
+  // another threshold.
+  test('a 429 holds pushes back for its Retry-After, and the alerts meanwhile, at ">0", go to the webhook instead', async () => {
     let first = true;
     stack.http.onPush = () => {
       if (!first) return null;
@@ -246,7 +281,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
       await waitFor(() => stack.http.pushesOf(reason).length === before + 2, "both pushes");
       await copy.stop();
       const events = stack.http.pushesOf(reason).slice(before).map((p) => JSON.parse(p.body));
-      const event = { id: expect.stringMatching(ALERT_ID), kind: "mail.failed", severity: "error", title: reason, key: "mail:smtp: server answered 535 to AUTH", notify: true };
+      const event = { id: expect.stringMatching(ALERT_ID), kind: "mail.failed", severity: "error", title: reason, key: "mail:smtp: server answered 535 to AUTH", threshold: ">0" };
       expect(events).toEqual([event, event]);
       expect(events[0].id).not.toBe(events[1].id);
       expect(stack.alerts).not.toContain(`auth: ${reason}`);
@@ -290,7 +325,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
         detail: title,
         key: "service.held_copy_in_effect:notes",
         fields: { service: "notes" },
-        notify: true,
+        threshold: ">0",
       });
       expect(stack.alerts).not.toContain(`auth: ${title}`);
     } finally {
@@ -323,7 +358,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
         title,
         key: `admin:user.disable:${user.username}`,
         fields: { admin: "host-cli", action: "user.disable", target: user.username },
-        notify: true,
+        threshold: ">0",
       });
       expect(stack.alerts).not.toContain(`auth (break-glass CLI): disabled ${user.username}`);
     });
@@ -355,7 +390,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
         title,
         key: `auth_access.changed:${row.id}`,
         fields: { user: row.id, role: "admin", actor: "host-cli" },
-        notify: true,
+        threshold: ">0",
       });
       expect(stack.http.pushesOf(`host-cli created ${username} with auth:admin`)).toHaveLength(1);
     });
@@ -397,7 +432,7 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
       title,
       key: `refresh_token.reused:${user.id}`,
       fields: { user: user.id, client: "tasks-ios" },
-      notify: true,
+      threshold: ">0",
     });
   });
 
@@ -418,7 +453,7 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
         title,
         key: "event.given_up:wiki",
         fields: { service: "wiki", attempts: 1, outbox_id: row.id },
-        notify: true,
+        threshold: ">0",
       });
     } finally {
       stack.http.onEvent = () => 204;
@@ -444,7 +479,7 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
       title: line,
       key: `http:GET:v1.me:${thrown}`,
       fields: { method: "GET", route: "v1.me", error: thrown },
-      notify: true,
+      threshold: ">0",
     });
   });
 });
