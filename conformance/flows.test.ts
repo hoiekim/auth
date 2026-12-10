@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { SoftAuthenticator } from "./authenticator";
+import { col, Insert, KeyRange, now, Query, scalar, Update } from "@hoie/database-client";
 import { backChannel, type Browser, defaultServices, enabled, linkIn, nest, newId, REDIRECTS, sha1Hex, sha256, signInTo, Stack, type TestUser, totp, waitFor } from "./harness";
 
 // The pages around an account's life (docs/DESIGN.md U5–U7, §7.5, §9.1,
@@ -13,6 +14,9 @@ setDefaultTimeout(30_000);
 
 const PW = "correct horse battery";
 const NEW_PW = "a whole new password";
+
+// Whole seconds, rounded, from a span the database gives in microseconds.
+const secondsOf = (micros: number): number => Math.round(micros / 1e6);
 
 function decode(s: string): string {
   return s
@@ -138,31 +142,40 @@ describe.skipIf(!enabled)("account flows", () => {
   // A one-time token row, written as the server writes one.
   async function issue(purpose: "reset" | "verify_email" | "activate", userId: string, email: string | null, opts: { expired?: boolean; used?: boolean } = {}): Promise<string> {
     const token = randomBytes(32).toString("base64url");
-    await stack.db`
-      INSERT INTO one_time_tokens (token_hash, purpose, user_id, email, expires_at, used_at)
-      VALUES (${sha256(token)}, ${purpose}, ${userId}, ${email},
-              ${opts.expired ? new Date(Date.now() - 1000) : new Date(Date.now() + 30 * 60 * 1000)}, ${opts.used ? new Date() : null})`;
+    await stack.db.insert(
+      Insert.into("one_time_tokens")
+        .set("token_hash", sha256(token))
+        .set("purpose", purpose)
+        .set("user_id", userId)
+        .set("email", email)
+        .set("expires_at", opts.expired ? new Date(Date.now() - 1000) : new Date(Date.now() + 30 * 60 * 1000))
+        .set("used_at", opts.used ? new Date() : null),
+    );
     return token;
   }
 
   async function invite(email: string, service = "wiki", role = "member", opts: { expired?: boolean } = {}): Promise<{ id: string; token: string }> {
     const token = randomBytes(32).toString("base64url");
     const id = newId("inv");
-    await stack.db`
-      INSERT INTO invites (id, email, service, role, token_hash, invited_by, expires_at)
-      VALUES (${id}, ${email}, ${service}, ${role}, ${sha256(token)}, 'host-cli',
-              ${opts.expired ? new Date(Date.now() - 1000) : new Date(Date.now() + 14 * 86400 * 1000)})`;
+    await stack.db.insert(
+      Insert.into("invites")
+        .set("id", id)
+        .set("email", email)
+        .set("service", service)
+        .set("role", role)
+        .set("token_hash", sha256(token))
+        .set("invited_by", "host-cli")
+        .set("expires_at", opts.expired ? new Date(Date.now() - 1000) : new Date(Date.now() + 14 * 86400 * 1000)),
+    );
     return { id, token };
   }
 
   async function userRow(id: string): Promise<Record<string, any> | undefined> {
-    const [row] = await stack.db`SELECT * FROM users WHERE id = ${id}`;
-    return row;
+    return stack.row(Query.table("users").key([id]));
   }
 
   async function userNamed(username: string): Promise<Record<string, any> | undefined> {
-    const [row] = await stack.db`SELECT * FROM users WHERE username = ${username}`;
-    return row;
+    return stack.row(Query.table("users").filter(col("username").eq(username)));
   }
 
   async function auditFor(action: string, userId: string | null) {
@@ -275,7 +288,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(row.password_hash).toStartWith("$argon2id$");
       expect(await Bun.password.verify(PW, row.password_hash)).toBe(true);
 
-      const tokens = await stack.db`SELECT purpose, email, used_at, extract(epoch FROM expires_at - now())::int AS ttl FROM one_time_tokens WHERE user_id = ${row.id}`;
+      const tokens = (await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(row.id)).columns(["purpose", "email", "used_at"]).select("ttl", col("expires_at").sub(now())))).map((t): any => ({ ...t, ttl: secondsOf(t.ttl) }));
       expect(tokens).toHaveLength(1);
       expect(tokens[0]).toMatchObject({ purpose: "verify_email", email, used_at: null });
       expect(tokens[0].ttl).toBeGreaterThan(24 * 3600 - 120);
@@ -312,7 +325,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(res.headers.getSetCookie().some((c) => c.startsWith("__Host-auth="))).toBe(true);
       const row = (await userNamed(username))!;
       expect(row.email).toBeNull();
-      const [token] = await stack.db`SELECT purpose, email FROM one_time_tokens WHERE user_id = ${row.id}`;
+      const token = await stack.row(Query.table("one_time_tokens").filter(col("user_id").eq(row.id)).columns(["purpose", "email"]));
       expect(token).toEqual({ purpose: "verify_email", email: typed });
       const mail = await stack.smtp.waitFor(typed);
       expect(mail.subject).toBe("Your address was used for another account");
@@ -338,7 +351,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(input(p, "return_to")!.value).toBe("/x");
       expect(res.headers.getSetCookie().some((c) => c.startsWith("__Host-auth="))).toBe(false);
       // Nothing of the attempt stays.
-      expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE email = ${email}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("email").eq(email)))).toHaveLength(0);
     });
 
     test("a refusal re-renders the form with every value kept and escaped, the password never", async () => {
@@ -530,7 +543,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const username = uname("next");
       expect((await signup(b, { username })).status).toBe(303);
       expect(await signedIn(b)).toMatchObject({ username });
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${old}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").key([old]))).toHaveLength(0);
     });
   });
 
@@ -620,7 +633,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const res = await stack.browser().form("/invite", { token, action: "accept" });
       expect(res.status).toBe(303);
       expect(res.headers.get("Location")).toBe(`/login?${new URLSearchParams({ return_to: `/invite?token=${token}` })}`);
-      expect((await stack.db`SELECT accepted_at FROM invites WHERE token_hash = ${sha256(token)}`)[0].accepted_at).toBeNull();
+      expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
     });
 
     test("POST accept, signed in: the role, audit rows, events, the invitation marked; a second use is refused", async () => {
@@ -629,9 +642,9 @@ describe.skipIf(!enabled)("account flows", () => {
       const b = await stack.session(bob);
       const res = await b.form("/invite", { token, action: "accept" });
       await expectMessage(res, 200, "Invitation accepted", "You can now use wiki.", { href: "/account", text: "Your account" });
-      const [access] = await stack.db`SELECT role, granted_by FROM access WHERE user_id = ${bob.id} AND service = 'wiki'`;
+      const access = await stack.row(Query.table("access").key([bob.id, "wiki"]).columns(["role", "granted_by"]));
       expect(access).toEqual({ role: "admin", granted_by: bob.id });
-      const [row] = await stack.db`SELECT accepted_by, accepted_at FROM invites WHERE id = ${id}`;
+      const row = (await stack.row(Query.table("invites").key([id]).columns(["accepted_by", "accepted_at"])))!;
       expect(row.accepted_by).toBe(bob.id);
       expect(row.accepted_at).toBeInstanceOf(Date);
       const [acc] = await auditFor("invite.accept", bob.id);
@@ -654,7 +667,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const { token } = await invite(`${uname("x")}@example.com`, "wiki", "owner");
       const b = await stack.session(carol);
       expect((await b.form("/invite", { token, action: "accept" })).status).toBe(200);
-      expect((await stack.db`SELECT role FROM access WHERE user_id = ${carol.id} AND service = 'wiki'`)[0].role).toBe("owner");
+      expect((await stack.row(Query.table("access").key([carol.id, "wiki"]).columns(["role"])))!.role).toBe("owner");
       expect((await auditFor("access.put", carol.id))[0]!.detail).toMatchObject({ role: "owner", previous: "member", reason: "invite" });
     });
 
@@ -663,7 +676,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const { id, token } = await invite(`${uname("x")}@example.com`, "wiki", "member");
       const b = await stack.session(dave);
       expect((await b.form("/invite", { token, action: "accept" })).status).toBe(200);
-      expect(await stack.db`SELECT role, granted_by FROM access WHERE user_id = ${dave.id} AND service = 'wiki'`).toEqual([{ role: "owner", granted_by: "host-cli" }]);
+      expect(await stack.rows(Query.table("access").key([dave.id, "wiki"]).columns(["role", "granted_by"]))).toEqual([{ role: "owner", granted_by: "host-cli" }]);
       expect(await auditFor("access.put", dave.id)).toEqual([]);
       expect((await auditFor("invite.accept", dave.id))).toHaveLength(1);
       const queued = (await stack.outbox("wiki")).filter((e) => e.payload.sub === dave.id);
@@ -688,8 +701,8 @@ describe.skipIf(!enabled)("account flows", () => {
       // The page still shows: the check is at acceptance.
       expect((await b.get(`/invite?token=${token}`)).status).toBe(200);
       await expectRefusal(await b.form("/invite", { token, action: "accept" }), 409, "This invitation is no longer valid.");
-      expect((await stack.db`SELECT accepted_at FROM invites WHERE id = ${id}`)[0].accepted_at).toBeNull();
-      expect(await stack.db`SELECT 1 FROM access WHERE user_id = ${frank.id}`).toHaveLength(0);
+      expect((await stack.row(Query.table("invites").key([id]).columns(["accepted_at"])))!.accepted_at).toBeNull();
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([frank.id])))).toHaveLength(0);
     });
 
     test.each([
@@ -718,12 +731,12 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(row).toMatchObject({ name: "Gina", email, kind: "person" });
       expect(row.email_verified_at).toBeInstanceOf(Date);
       expect(await Bun.password.verify(PW, row.password_hash)).toBe(true);
-      expect(await stack.db`SELECT role, granted_by FROM access WHERE user_id = ${row.id}`).toEqual([{ role: "user", granted_by: row.id }]);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([row.id])).columns(["role", "granted_by"]))).toEqual([{ role: "user", granted_by: row.id }]);
       expect((await auditFor("user.signup", row.id))[0]).toMatchObject({ actor: row.id, ip: b.ip, detail: { invite: id } });
       expect((await auditFor("invite.accept", row.id))[0]).toMatchObject({ detail: { id, service: "mailbox" } });
       expect((await auditFor("access.put", row.id))[0]!.detail).toEqual({ service: "mailbox", role: "user", previous: null, reason: "invite" });
       expect((await auditFor("login.ok", row.id))[0]!.detail).toMatchObject({ method: "signup", amr: ["pwd"] });
-      const [inv] = await stack.db`SELECT accepted_by FROM invites WHERE id = ${id}`;
+      const inv = (await stack.row(Query.table("invites").key([id]).columns(["accepted_by"])))!;
       expect(inv.accepted_by).toBe(row.id);
       const types = (await stack.outbox("mailbox")).filter((e) => e.payload.sub === row.id).map((e) => e.type);
       expect(types).toEqual(["access.changed", "invite.accepted"]);
@@ -753,7 +766,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const { token } = await invite(`${uname("x")}@example.com`);
       const all = { token, action: "create", username: uname("h"), name: "H", password: PW, ...fields };
       await expectMessage(await stack.browser().form("/invite", all), 400, "Couldn't create the account", message, back(token));
-      expect((await stack.db`SELECT accepted_at FROM invites WHERE token_hash = ${sha256(token)}`)[0].accepted_at).toBeNull();
+      expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
     });
 
     test("POST create: the username, or the invited address, as the password is refused", async () => {
@@ -782,7 +795,7 @@ describe.skipIf(!enabled)("account flows", () => {
         back(token),
       );
       expect(await userNamed(username)).toBeUndefined();
-      expect((await stack.db`SELECT accepted_at FROM invites WHERE token_hash = ${sha256(token)}`)[0].accepted_at).toBeNull();
+      expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
     });
 
     test("POST create shares the per-IP account-creation limit with sign-up", async () => {
@@ -827,7 +840,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(out.code).toBe(0);
       const url = /https?:\/\/\S+\/activate\?token=\S+/.exec(out.stdout)![0];
       expect(new URL(url).origin).toBe(stack.issuer);
-      const [ttl] = await stack.db`SELECT extract(epoch FROM t.expires_at - now())::int AS s FROM one_time_tokens t JOIN users u ON u.id = t.user_id WHERE u.username = ${username}`;
+      const [ttl] = (await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(scalar(Query.table("users").filter(col("username").eq(username)).columns(["id"])))).select("s", col("expires_at").sub(now())))).map((t): any => ({ s: secondsOf(t.s) }));
       expect(ttl.s).toBeGreaterThan(14 * 86400 - 120);
       expect(ttl.s).toBeLessThanOrEqual(14 * 86400);
       expect((await stack.browser().form("/activate", { token: tokenIn(url), password: NEW_PW })).status).toBe(303);
@@ -917,7 +930,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(await Bun.password.verify(PW, (await userRow(user.id))!.password_hash)).toBe(true);
       expect(await auditFor("user.activate", user.id)).toEqual([]);
       // Refused, the token is left as it was.
-      expect(await stack.db`SELECT used_at FROM one_time_tokens WHERE user_id = ${user.id} AND purpose = 'activate'`).toEqual([{ used_at: null }]);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id).and(col("purpose").eq("activate"))).columns(["used_at"]))).toEqual([{ used_at: null }]);
     });
 
     test.each([
@@ -925,18 +938,18 @@ describe.skipIf(!enabled)("account flows", () => {
       ["no address", null],
     ])("refused once the account's email is %s, not the token's", async (_, email) => {
       const { user, token } = await pending();
-      const [{ email: sentTo }] = await stack.db`SELECT email FROM users WHERE id = ${user.id}`;
-      await stack.db`UPDATE users SET email = ${email} WHERE id = ${user.id}`;
+      const { email: sentTo } = (await stack.row(Query.table("users").key([user.id]).columns(["email"])))!;
+      await stack.db.update(Update.table("users").key([user.id]).set("email", email));
       await expectMessage(await stack.browser().form("/activate", { token, password: NEW_PW }), 404, "Link not valid", "This activation link has expired or was already used.");
       expect((await userRow(user.id))!.password_hash).toBeNull();
       // Refused, the token is left as it was: with the address back, it works.
-      await stack.db`UPDATE users SET email = ${sentTo} WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("email", sentTo));
       expect((await stack.browser().form("/activate", { token, password: NEW_PW })).status).toBe(303);
     });
 
     test("the token's address matches the account's ignoring case", async () => {
       const { user, token } = await pending();
-      await stack.db`UPDATE users SET email = upper(email) WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("email", col("email").upper()));
       expect((await stack.browser().form("/activate", { token, password: NEW_PW })).status).toBe(303);
     });
   });
@@ -988,7 +1001,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(mail.text).toContain("expires in 30 minutes");
       const link = linkIn(mail);
       expect(link.origin + link.pathname).toBe(`${stack.issuer}/reset/confirm`);
-      const [tok] = await stack.db`SELECT purpose, email, extract(epoch FROM expires_at - now())::int AS ttl FROM one_time_tokens WHERE user_id = ${real.id}`;
+      const [tok] = (await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(real.id)).columns(["purpose", "email"]).select("ttl", col("expires_at").sub(now())))).map((t): any => ({ ...t, ttl: secondsOf(t.ttl) }));
       expect(tok.purpose).toBe("reset");
       expect(tok.email).toBe(real.email);
       expect(tok.ttl).toBeGreaterThan(30 * 60 - 120);
@@ -999,7 +1012,7 @@ describe.skipIf(!enabled)("account flows", () => {
       for (const u of [disabled, bot]) expect(stack.smtp.to(u.email!)).toEqual([]);
       for (const u of [disabled, bot, noEmail]) {
         expect(await auditFor("reset.requested", u.id)).toEqual([]);
-        expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE user_id = ${u.id}`).toHaveLength(0);
+        expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(u.id)))).toHaveLength(0);
       }
     });
 
@@ -1008,7 +1021,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const res = await stack.browser().form("/reset", { action: "email", login: `${name}\u0000x` });
       expect(res.status).toBe(200);
       expect((await pageOf(res)).text).toContain(RESET_SENT);
-      const [row] = await stack.db`SELECT hits FROM throttle WHERE key = ${`mail:to:${name}\uFFFDx`}`;
+      const row = await stack.row(Query.table("throttle").key([`mail:to:${name}\uFFFDx`]).columns(["hits"]));
       expect(Number(row?.hits)).toBe(1);
     });
 
@@ -1079,7 +1092,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(res.headers.get("Location")).toBe(`/login?${new URLSearchParams({ login_hint: u.username, notice: "reset" })}`);
       expect(await Bun.password.verify(NEW_PW, (await userRow(u.id))!.password_hash)).toBe(true);
       expect(await signedIn(session)).toBeNull();
-      expect(await stack.db`SELECT 1 FROM sessions WHERE user_id = ${u.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(u.id)))).toHaveLength(0);
       const refresh = await backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token!, client_id: "tasks-ios" });
       expect(refresh.status).toBe(400);
       expect(((await refresh.json()) as any).error).toBe("invalid_grant");
@@ -1120,7 +1133,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const p = await pageOf(await recovery(stack.browser(), `${name}\u0000x`, "aaaa-aaaa-aaaa-aaaa-aaaa-aaaa"));
       expect(p.status).toBe(401);
       expect(p.text).toContain("That username and recovery code don't match.");
-      const [row] = await stack.db`SELECT hits FROM throttle WHERE key = ${`login:name:${name}\uFFFDx`}`;
+      const row = await stack.row(Query.table("throttle").key([`login:name:${name}\uFFFDx`]).columns(["hits"]));
       expect(Number(row?.hits)).toBe(1);
     });
 
@@ -1159,7 +1172,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const p = await pageOf(await recovery(stack.browser(), u.username, u.recoveryCodes[0]!));
       expect(p.status).toBe(401);
       expect(p.text).toContain("That username and recovery code don't match.");
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${u.id} AND used_at IS NULL`).toHaveLength(1);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([u.id])).filter(col("used_at").isNull()))).toHaveLength(1);
     });
 
     test("five failures on an account, then 429 with Retry-After, even with a valid code", async () => {
@@ -1172,7 +1185,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const retry = Number(res.headers.get("Retry-After"));
       expect(retry).toBeGreaterThan(0);
       expect(retry).toBeLessThanOrEqual(60);
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${u.id} AND used_at IS NULL`).toHaveLength(1);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([u.id])).filter(col("used_at").isNull()))).toHaveLength(1);
     });
 
     test("an unknown name waits after five failures just like an account", async () => {
@@ -1200,9 +1213,9 @@ describe.skipIf(!enabled)("account flows", () => {
   describe("reset confirm", () => {
     async function withPasskey(user: TestUser): Promise<SoftAuthenticator> {
       const authenticator = new SoftAuthenticator();
-      await stack.db`
-        INSERT INTO passkeys (id, user_id, credential_id, public_key, name)
-        VALUES (${newId("pk")}, ${user.id}, ${authenticator.credentialId}, ${Buffer.from(authenticator.cose)}, 'Laptop')`;
+      await stack.db.insert(
+        Insert.into("passkeys").set("id", newId("pk")).set("user_id", user.id).set("credential_id", authenticator.credentialId).set("public_key", Buffer.from(authenticator.cose)).set("name", "Laptop"),
+      );
       return authenticator;
     }
 
@@ -1304,10 +1317,10 @@ describe.skipIf(!enabled)("account flows", () => {
       const u = await stack.user({ username: uname("moved") });
       const token = await issue("reset", u.id, u.email!.toUpperCase());
       expect((await stack.browser().get(`/reset/confirm?token=${token}`)).status).toBe(200);
-      await stack.db`UPDATE users SET email = 'elsewhere@example.org' WHERE id = ${u.id}`;
+      await stack.db.update(Update.table("users").key([u.id]).set("email", "elsewhere@example.org"));
       await expectMessage(await stack.browser().get(`/reset/confirm?token=${token}`), 404, "Link not valid", "This reset link has expired or was already used.", { href: "/reset", text: "Ask for a new one" });
       await expectMessage(await stack.browser().form("/reset/confirm", { token, password: NEW_PW }), 404, "Link not valid", "This reset link has expired or was already used.", null);
-      await stack.db`UPDATE users SET email = ${u.email} WHERE id = ${u.id}`;
+      await stack.db.update(Update.table("users").key([u.id]).set("email", u.email));
       expect((await stack.browser().form("/reset/confirm", { token, password: NEW_PW })).status).toBe(303);
     });
 
@@ -1333,7 +1346,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(await auditFor("recovery.used", u.id)).toEqual([]);
       const notice = await stack.smtp.waitFor(u.email!, (m) => m.subject === "Security notice: password reset");
       expect(notice.text).toContain(`On the account "${u.username}": password reset.`);
-      const [row] = await stack.db`SELECT used_at FROM one_time_tokens WHERE token_hash = ${sha256(token)}`;
+      const row = (await stack.row(Query.table("one_time_tokens").key([sha256(token)]).columns(["used_at"])))!;
       expect(row.used_at).toBeInstanceOf(Date);
       await expectMessage(await stack.browser().form("/reset/confirm", { token, password: "another new password" }), 404, "Link not valid", "This reset link has expired or was already used.");
       // The failure counter is gone: the new password signs in at once.
@@ -1350,7 +1363,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const u = await stack.user({ username: uname("pp"), totp: true, recoveryCodes: 1 });
       const token = await issue("reset", u.id, u.email);
       await expectMessage(await stack.browser().form("/reset/confirm", { token, password, code: u.recoveryCodes[0]! }), 400, "Choose another password", message, back(token));
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${u.id} AND used_at IS NULL`).toHaveLength(1);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([u.id])).filter(col("used_at").isNull()))).toHaveLength(1);
       expect(await auditFor("reset.fail", u.id)).toEqual([]);
       expect((await stack.browser().form("/reset/confirm", { token, password: NEW_PW, code: u.recoveryCodes[0]! })).status).toBe(303);
     });
@@ -1387,7 +1400,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const login = await stack.browser().form("/login", { login: u.username, password: PW });
       expect(login.status).toBe(429);
       // The link is unspent.
-      expect((await stack.db`SELECT used_at FROM one_time_tokens WHERE token_hash = ${sha256(token)}`)[0].used_at).toBeNull();
+      expect((await stack.row(Query.table("one_time_tokens").key([sha256(token)]).columns(["used_at"])))!.used_at).toBeNull();
     });
 
     test("TOTP: a recovery code instead is spent, audited and notified", async () => {
@@ -1397,7 +1410,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect((await b.form("/reset/confirm", { token, password: NEW_PW, code: u.recoveryCodes[1]! })).status).toBe(303);
       expect((await auditFor("password.reset", u.id))[0]!.detail).toEqual({ method: "recovery_code" });
       expect((await auditFor("recovery.used", u.id))[0]).toMatchObject({ actor: u.id, ip: b.ip });
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${u.id} AND used_at IS NULL`).toHaveLength(1);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([u.id])).filter(col("used_at").isNull()))).toHaveLength(1);
       await stack.smtp.waitFor(u.email!, (m) => m.subject === "Security notice: password reset");
       await stack.smtp.waitFor(u.email!, (m) => m.subject === "Security notice: a recovery code was used");
     });
@@ -1677,7 +1690,7 @@ describe.skipIf(!enabled)("a deployment whose services take no sign-ups", () => 
     const username = uname("closed");
     const res = await stack.browser().form("/signup", { username, email: `${username}@example.com`, password: PW }, { csrf: null, origin: "https://evil.example.com" });
     await expectMessage(res, 404, "Not available", "Accounts here are created by invitation.", null);
-    expect(await stack.db`SELECT 1 FROM users WHERE username = ${username}`).toHaveLength(0);
+    expect(await stack.rows(Query.table("users").filter(col("username").eq(username)))).toHaveLength(0);
   });
 
   test("the sign-in page offers no sign-up", async () => {
@@ -1699,8 +1712,8 @@ describe.skipIf(!enabled)("a deployment whose services take no sign-ups", () => 
     const b = await stack.session(user);
     expect((await b.get(`/invite?token=${token}`)).status).toBe(200);
     await expectRefusal(await b.form("/invite", { token, action: "accept" }), 409, "This invitation is no longer valid.");
-    expect(await stack.db`SELECT 1 FROM access WHERE user_id = ${user.id}`).toHaveLength(0);
-    expect((await stack.db`SELECT accepted_at FROM invites WHERE token_hash = ${sha256(token)}`)[0].accepted_at).toBeNull();
+    expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])))).toHaveLength(0);
+    expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
   });
 
   test("an invitation whose service has since closed: creating the account is 409, no longer valid, and makes no account", async () => {
@@ -1711,13 +1724,13 @@ describe.skipIf(!enabled)("a deployment whose services take no sign-ups", () => 
       href: `/invite?${new URLSearchParams({ token })}`,
       text: "Back",
     });
-    expect(await stack.db`SELECT 1 FROM users WHERE username = ${username}`).toHaveLength(0);
+    expect(await stack.rows(Query.table("users").filter(col("username").eq(username)))).toHaveLength(0);
   });
 
   test("an invitation to a registered service, still valid, is accepted", async () => {
     const token = await invited("editor");
     const user = await stack.user({ username: uname("reg-ok") });
     expect((await (await stack.session(user)).form("/invite", { token, action: "accept" })).status).toBe(200);
-    expect(await stack.db`SELECT role FROM access WHERE user_id = ${user.id} AND service = 'tasks'`).toEqual([{ role: "editor" }]);
+    expect(await stack.rows(Query.table("access").key([user.id, "tasks"]).columns(["role"]))).toEqual([{ role: "editor" }]);
   });
 });

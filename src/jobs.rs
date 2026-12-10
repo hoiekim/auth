@@ -1,40 +1,41 @@
-//! Background work. Every copy runs it; Postgres decides who does what, so
-//! nothing depends on which copy is up (docs/DESIGN.md §8).
+//! Background work. Every copy runs it; the database decides who does what,
+//! so nothing depends on which copy is up (docs/DESIGN.md §8).
 
 use std::time::Duration;
 
-use deadpool_postgres::Pool;
+use hoie_database_client::{col, days, hours, now, Client, Delete, Expr};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::alerts::Alert;
 use crate::app::App;
-use crate::db::Tx;
+use crate::db::Q;
 use crate::error::Result;
 use crate::events::deliver_due;
 use crate::keys::rotate_keys;
 
-/// Drops what has expired (§8 Housekeeping), in one copy at a time.
-pub async fn housekeep(pool: &Pool, audit_retention_days: i32) -> Result<bool> {
-    let tx = Tx::begin(pool).await?;
-    let work = async {
-        let q = tx.q();
-        if !q.one("SELECT pg_try_advisory_xact_lock(hashtext('auth.housekeeping')) AS got", &[]).await?.try_get::<_, bool>("got")? {
-            return Ok(false);
-        }
-        q.execute("DELETE FROM auth_codes WHERE expires_at < now() - interval '1 hour'", &[]).await?;
-        q.execute("DELETE FROM one_time_tokens WHERE expires_at < now() - interval '1 day'", &[]).await?;
-        q.execute("DELETE FROM sessions WHERE expires_at < now() OR ends_at < now()", &[]).await?;
-        q.execute("DELETE FROM refresh_tokens WHERE expires_at < now() OR revoked_at < now() - interval '1 day'", &[]).await?;
-        q.execute("DELETE FROM invites WHERE accepted_at IS NULL AND expires_at < now() - interval '30 days'", &[]).await?;
-        q.execute("DELETE FROM throttle WHERE window_start < now() - interval '1 day'", &[]).await?;
-        q.execute("DELETE FROM outbox WHERE delivered_at < now() - interval '7 days' OR failed_at < now() - interval '7 days'", &[]).await?;
-        q.execute("DELETE FROM audit WHERE at < now() - make_interval(days => $1)", &[&audit_retention_days]).await?;
+/// Drops what has expired (§8 Housekeeping), in one copy at a time: the
+/// copy that takes the lock. Each delete stands alone; one cut short is
+/// finished by the next pass.
+pub async fn housekeep(client: &Client, audit_retention_days: i32) -> Result<bool> {
+    let Some(lock) = client.try_lock("auth.housekeeping").await? else { return Ok(false) };
+    let swept = async {
+        let q = Q::Pool(client);
+        let gone = |table: &str, condition: Expr| q.delete(Delete::from(table).filter(condition));
+        gone("auth_codes", col("expires_at").lt(now() - hours(1))).await?;
+        gone("one_time_tokens", col("expires_at").lt(now() - days(1))).await?;
+        gone("sessions", col("expires_at").lt(now()).or(col("ends_at").lt(now()))).await?;
+        gone("refresh_tokens", col("expires_at").lt(now()).or(col("revoked_at").lt(now() - days(1)))).await?;
+        gone("invites", col("accepted_at").is_null().and(col("expires_at").lt(now() - days(30)))).await?;
+        gone("throttle", col("window_start").lt(now() - days(1))).await?;
+        gone("outbox", col("delivered_at").lt(now() - days(7)).or(col("failed_at").lt(now() - days(7)))).await?;
+        gone("audit", col("at").lt(now() - days(i64::from(audit_retention_days)))).await?;
         Ok(true)
     }
     .await;
-    tx.finish(work).await
+    let _ = lock.unlock().await;
+    swept
 }
 
 const OUTBOX_EVERY: Duration = Duration::from_millis(1000);
@@ -84,8 +85,8 @@ pub fn start_jobs(app: &App) -> Jobs {
                 _ = hourly_stop.changed() => return,
             }
             let pass: Result<()> = async {
-                rotate_keys(&hourly_app.pool, &hourly_app.crypt).await?;
-                housekeep(&hourly_app.pool, hourly_app.config.audit_retention_days).await?;
+                rotate_keys(&hourly_app.client, &hourly_app.crypt).await?;
+                housekeep(&hourly_app.client, hourly_app.config.audit_retention_days).await?;
                 Ok(())
             }
             .await;

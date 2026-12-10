@@ -1,4 +1,5 @@
-import { SQL, type Subprocess } from "bun";
+import { type Subprocess } from "bun";
+import { Client, Delete, Insert, PRIMARY, Query, Timestamp, Update, col, now, seconds, type Row } from "@hoie/database-client";
 import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, hkdfSync, type KeyObject, randomBytes, verify as verifySignature } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -9,7 +10,7 @@ import { checked, checkRawAnswers, checkResponse } from "./header-policy";
 
 // The conformance suite's support: it starts the server as a deployment
 // would, as a process configured through its environment, and reaches it only
-// over HTTP, SMTP and Postgres: the binary `cargo build --release` makes.
+// over HTTP, SMTP and the database: the binary `cargo build --release` makes.
 // Every answer read here is checked against the header policy
 // (header-policy.ts); a test that reads one itself uses `checked`,
 // `checkResponse` or `checkRawAnswers`.
@@ -18,9 +19,25 @@ export { checked, checkRawAnswers, checkResponse, expectViolation };
 
 const ROOT = resolve(import.meta.dir, "..");
 
+// The administrator's URL of a database server the suite may make databases
+// on, `database://:<admin password>@host:port`: each Stack makes one of its
+// own and drops it after. The suite needs one; without it every file skips.
 export const TEST_DATABASE_URL = process.env.TEST_DATABASE_URL;
-// The suite needs Postgres; without it every file skips, like the database tests.
 export const enabled = Boolean(TEST_DATABASE_URL);
+
+// A value read from the database as the tests compare it: a timestamp as a
+// Date, bytes as a Buffer, and the same inside lists.
+export function plain(value: unknown): any {
+  if (value instanceof Timestamp) return value.toDate();
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (Array.isArray(value)) return value.map(plain);
+  return value;
+}
+
+// A row as a plain object (see plain()).
+export function plainRow(row: Row): Record<string, any> {
+  return Object.fromEntries(Object.entries(row.toObject()).map(([k, v]) => [k, plain(v)]));
+}
 
 const SERVER_BIN = process.env.AUTH_BIN ?? join(ROOT, "target", "release", "auth");
 
@@ -914,7 +931,7 @@ export class HttpSink {
   }
 }
 
-// ------------------------------------------------------ Postgres behind TLS
+// ------------------------------------------------------ the database behind TLS
 
 // A certificate and its key, as PEM files.
 export interface Certificate {
@@ -923,8 +940,8 @@ export interface Certificate {
 }
 
 // Certificates made with the openssl command, in `dir`: self-signed ones as
-// `openssl req -x509` makes them (marked as a CA, unless `ca` is false: how
-// Postgres's documentation has one made), and ones a test CA issues.
+// `openssl req -x509` makes them (marked as a CA, unless `ca` is false), and
+// ones a test CA issues.
 export class Certificates {
   #made = 0;
   #ca: Certificate | null = null;
@@ -980,120 +997,47 @@ export class Certificates {
 
 const NEW_KEY = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"];
 
-// What one connection through a PostgresFront did: whether it asked for TLS
-// (sent an SSLRequest), got it, and the common name of the certificate it
-// showed, if it showed one.
-export interface FrontSession {
-  asked: boolean;
-  tls: boolean;
-  clientCert: string | null;
-}
-
-const SSL_REQUEST = 80877103;
-const GSSENC_REQUEST = 80877104;
-
-// A Postgres that speaks TLS, standing in front of the test database: it
-// answers a client's SSLRequest as Postgres does, with `S`, or with `N` when
-// it is given no certificate; ends TLS with its certificate, asking for the
-// client's; and passes the plaintext on. Every connection is recorded.
-export class PostgresFront {
-  readonly sessions: FrontSession[] = [];
+// A database server that speaks TLS, standing in front of the test one: it
+// ends TLS 1.3 with its certificate and passes the plaintext on to
+// TEST_DATABASE_URL's host. Counts the connections that finished a handshake.
+export class TlsFront {
+  handshakes = 0;
   port = 0;
-  #front: net.Server | null = null;
-  #inner: import("node:tls").Server | null = null;
+  #server: import("node:tls").Server | null = null;
   #sockets = new Set<net.Socket>();
 
-  static async start(certificate: Certificate | null): Promise<PostgresFront> {
-    const front = new PostgresFront();
+  static async start(certificate: Certificate): Promise<TlsFront> {
+    const front = new TlsFront();
     await front.#listen(certificate);
     return front;
   }
 
-  // The stack's schema through this front: TEST_DATABASE_URL's user,
-  // password and database at `host` (127.0.0.1 unless given), with `query`
-  // after the schema.
-  url(stack: Stack, query = "", host = "127.0.0.1"): string {
-    const db = new URL(TEST_DATABASE_URL!);
-    return `postgres://${db.username}:${db.password}@${host}:${this.port}${db.pathname}?options=-c%20search_path%3D${stack.schema}${query ? `&${query}` : ""}`;
-  }
-
   async stop(): Promise<void> {
     for (const socket of this.#sockets) socket.destroy();
-    await Promise.all([this.#front, this.#inner].map((server) => new Promise<void>((done) => (server ? server.close(() => done()) : done()))));
+    await new Promise<void>((done) => (this.#server ? this.#server.close(() => done()) : done()));
   }
 
-  async #listen(certificate: Certificate | null): Promise<void> {
+  async #listen(certificate: Certificate): Promise<void> {
     const tls = await import("node:tls");
-    const db = new URL(TEST_DATABASE_URL!);
-    const upstream = () => this.#track(net.connect(Number(db.port || 5432), db.hostname));
-    const join = (a: net.Socket, b: net.Socket) => {
-      a.pipe(b);
-      b.pipe(a);
+    const upstream = new URL(TEST_DATABASE_URL!);
+    const options = { key: readFileSync(certificate.key), cert: readFileSync(certificate.cert), minVersion: "TLSv1.3" as const };
+    this.#server = tls.createServer(options, (socket) => {
+      this.handshakes++;
+      const to = this.#track(net.connect(Number(upstream.port || 5454), upstream.hostname));
+      this.#track(socket);
+      socket.pipe(to);
+      to.pipe(socket);
       for (const [x, y] of [
-        [a, b],
-        [b, a],
+        [socket, to],
+        [to, socket],
       ] as const) {
-        x.on("error", () => y.destroy());
         x.on("close", () => y.destroy());
       }
-    };
-    // TLS ends here; the front pipes the client's bytes in after its `S`.
-    const handshakes = new Map<number, FrontSession>();
-    if (certificate) {
-      const options = { key: readFileSync(certificate.key), cert: readFileSync(certificate.cert), requestCert: true, rejectUnauthorized: false };
-      this.#inner = tls.createServer(options, (socket) => {
-        this.#track(socket);
-        const session = handshakes.get(socket.remotePort ?? 0);
-        if (session) {
-          session.tls = true;
-          const peer = socket.getPeerCertificate() as { subject?: { CN?: string } } | null;
-          session.clientCert = peer?.subject?.CN ?? null;
-        }
-        join(socket, upstream());
-      });
-      this.#inner.on("tlsClientError", () => {});
-      await new Promise<void>((done) => this.#inner!.listen(0, "127.0.0.1", done));
-    }
-    const innerPort = this.#inner ? (this.#inner.address() as net.AddressInfo).port : 0;
-    this.#front = net.createServer((client) => {
-      this.#track(client);
-      const session: FrontSession = { asked: false, tls: false, clientCert: null };
-      this.sessions.push(session);
-      let buffered = Buffer.alloc(0);
-      const onData = (chunk: Buffer) => {
-        buffered = Buffer.concat([buffered, chunk]);
-        while (buffered.length >= 8 && buffered.readUInt32BE(0) === 8) {
-          const code = buffered.readUInt32BE(4);
-          if (code === GSSENC_REQUEST) {
-            client.write("N");
-          } else if (code === SSL_REQUEST) {
-            session.asked = true;
-            if (!this.#inner) client.write("N");
-            else {
-              client.off("data", onData);
-              const to = this.#track(net.connect(innerPort, "127.0.0.1"));
-              to.on("connect", () => handshakes.set(to.localPort ?? 0, session));
-              const rest = buffered.subarray(8);
-              if (rest.length > 0) to.write(rest);
-              join(client, to);
-              client.write("S");
-              return;
-            }
-          } else break;
-          buffered = buffered.subarray(8);
-        }
-        if (buffered.length < 8) return;
-        // A startup message: plaintext from here.
-        client.off("data", onData);
-        const to = upstream();
-        to.write(buffered);
-        join(client, to);
-      };
-      client.on("data", onData);
-      client.on("error", () => {});
     });
-    await new Promise<void>((done) => this.#front!.listen(0, "127.0.0.1", done));
-    this.port = (this.#front.address() as net.AddressInfo).port;
+    this.#server.on("tlsClientError", () => {});
+    this.#server.on("connection", (socket: net.Socket) => this.#track(socket));
+    await new Promise<void>((done) => this.#server!.listen(0, "127.0.0.1", done));
+    this.port = (this.#server.address() as net.AddressInfo).port;
   }
 
   #track<T extends net.Socket>(socket: T): T {
@@ -1210,9 +1154,9 @@ export interface NewSession {
   authAge?: number;
   ip?: string | null;
   userAgent?: string | null;
-  // Idle and absolute expiry, as SQL intervals from now.
-  expiresIn?: string;
-  endsIn?: string;
+  // Idle and absolute expiry, in seconds from now: 7 and 30 days unless given.
+  expiresIn?: number;
+  endsIn?: number;
 }
 
 const PASSWORD = "correct horse battery";
@@ -1230,12 +1174,14 @@ export function hashPassword(password: string): Promise<string> {
 
 let browsers = 0;
 
-// A deployment in miniature: Postgres (a schema of its own), the server under
-// test, and the endpoints it talks to.
+// A deployment in miniature: a database of its own, the server under test,
+// and the endpoints it talks to.
 export class Stack {
   readonly http = new HttpSink();
   readonly smtp = new SmtpSink();
-  readonly schema = `c_${randomBytes(6).toString("hex")}`;
+  // The stack's database, made on TEST_DATABASE_URL's server for it alone.
+  readonly database = `c_${randomBytes(6).toString("hex")}`;
+  readonly databasePassword = randomBytes(12).toString("hex");
   readonly dir = mkdtempSync(join(tmpdir(), "auth-conformance-"));
   // Secrets of the services file's confidential clients, by client id.
   readonly secrets: Record<string, string> = {};
@@ -1244,8 +1190,8 @@ export class Stack {
   port = 0;
   env: Record<string, string | undefined> = {};
   servicesFile: unknown = null;
-  #admin!: SQL;
-  #db!: SQL;
+  #admin!: Client;
+  #db!: Client;
   #server: ServerProcess | null = null;
   #crypt: Crypt | null = null;
 
@@ -1260,17 +1206,22 @@ export class Stack {
     if (!TEST_DATABASE_URL) throw new Error("TEST_DATABASE_URL is not set");
     await this.smtp.listen();
     this.port = await freePort();
-    this.#admin = new SQL(TEST_DATABASE_URL, { max: 1 });
-    await this.#admin.unsafe(`CREATE SCHEMA ${this.schema}`);
-    this.#db = new SQL(TEST_DATABASE_URL, { max: 3, connection: { search_path: this.schema } });
+    this.#admin = Client.lazy(TEST_DATABASE_URL);
+    await this.#admin.admin.createDatabase(this.database, this.databasePassword);
+    this.#db = Client.lazy(`${this.databaseUrl}${this.databaseUrl.includes("?") ? "&" : "?"}pool=3`);
     const services = opts.services === undefined ? defaultServices : opts.services;
     this.servicesFile = typeof services === "function" ? (services as (e: (s: string) => string) => unknown)((s) => this.http.eventsUrl(s)) : services;
     const file = join(this.dir, "services.json");
     if (this.servicesFile !== null) writeFileSync(file, typeof this.servicesFile === "string" ? this.servicesFile : JSON.stringify(this.servicesFile));
     this.http.issuer = this.issuer;
     this.http.publishedKey = async (kid) => {
-      const [row] = await this.#db`SELECT public_jwk FROM signing_keys WHERE kid = ${kid} AND publish_at <= now() AND (retire_at IS NULL OR retire_at > now())`;
-      return row ? createPublicKey({ key: row.public_jwk, format: "jwk" }) : null;
+      const row = await this.#db.queryOpt(
+        Query.table("signing_keys")
+          .key([kid])
+          .filter(col("publish_at").le(now()).and(col("retire_at").isNull().or(col("retire_at").gt(now()))))
+          .columns(["public_jwk"]),
+      );
+      return row ? createPublicKey({ key: row.get("public_jwk") as any, format: "jwk" }) : null;
     };
     this.env = {
       PORT: String(this.port),
@@ -1302,9 +1253,11 @@ export class Stack {
     }
   }
 
-  // The schema's own connection string, as a deployment's DATABASE_URL.
+  // The database's own URL, as a deployment's DATABASE_URL: TEST_DATABASE_URL
+  // with the stack's database and password, and the same settings.
   get databaseUrl(): string {
-    return `${TEST_DATABASE_URL}${TEST_DATABASE_URL!.includes("?") ? "&" : "?"}options=-c%20search_path%3D${this.schema}`;
+    const admin = new URL(TEST_DATABASE_URL!);
+    return `database://${this.database}:${this.databasePassword}@${admin.host}${admin.search}`;
   }
 
   get issuer(): string {
@@ -1325,8 +1278,20 @@ export class Stack {
     return this.server.logs;
   }
 
-  get db(): SQL {
+  // The suite's own client on the stack's database, for arranging and
+  // inspecting state.
+  get db(): Client {
     return this.#db;
+  }
+
+  // The rows a query returns, as plain objects (see plain()).
+  async rows(query: Query): Promise<Record<string, any>[]> {
+    return (await this.#db.query(query)).objects().map((row) => Object.fromEntries(Object.entries(row).map(([k, v]) => [k, plain(v)])));
+  }
+
+  // The first row a query returns as a plain object, or undefined.
+  async row(query: Query): Promise<Record<string, any> | undefined> {
+    return (await this.rows(query.limit(1)))[0];
   }
 
   get crypt(): Crypt {
@@ -1349,9 +1314,9 @@ export class Stack {
   async stop(): Promise<void> {
     for (const copy of this.copies) await copy.stop();
     if (this.#server) await this.#server.stop();
-    await this.#db.close();
-    await this.#admin.unsafe(`DROP SCHEMA ${this.schema} CASCADE`);
-    await this.#admin.close();
+    this.#db.close();
+    await this.#admin.admin.dropDatabaseIfExists(this.database);
+    this.#admin.close();
     await this.http.close();
     await this.smtp.close();
     rmSync(this.dir, { recursive: true, force: true });
@@ -1415,7 +1380,7 @@ export class Stack {
   // A live secret for a client, written as the server stores one.
   async clientSecret(clientId: string): Promise<string> {
     const secret = randomToken();
-    await this.#db`INSERT INTO client_secrets (client_id, secret_hash) VALUES (${clientId}, ${sha256(secret)})`;
+    await this.#db.insert(Insert.into("client_secrets").set("client_id", clientId).set("secret_hash", sha256(secret)));
     return secret;
   }
 
@@ -1431,20 +1396,28 @@ export class Stack {
     const email = u.email === undefined ? (kind === "bot" ? null : `${u.username}@example.com`) : u.email;
     const name = u.name ?? u.username.charAt(0).toUpperCase() + u.username.slice(1);
     const id = newId("usr");
-    await this.#db`
-      INSERT INTO users (id, username, name, email, email_verified_at, kind, owner_id, password_hash, disabled_at)
-      VALUES (${id}, ${u.username}, ${name}, ${email}, ${(u.emailVerified ?? email !== null) ? new Date() : null}, ${kind}, ${u.ownerId ?? null}, ${hash},
-              ${u.disabled ? new Date() : null})`;
+    await this.#db.insert(
+      Insert.into("users")
+        .set("id", id)
+        .set("username", u.username)
+        .set("name", name)
+        .set("email", email)
+        .set("email_verified_at", (u.emailVerified ?? email !== null) ? now() : null)
+        .set("kind", kind)
+        .set("owner_id", u.ownerId ?? null)
+        .set("password_hash", hash)
+        .set("disabled_at", u.disabled ? now() : null),
+    );
     for (const [service, role] of Object.entries(u.access ?? {})) await this.grant(id, service, role);
     let totpSecret: Buffer | null = null;
     if (u.totp) {
       totpSecret = u.totp === true ? randomBytes(20) : Buffer.from(u.totp);
-      await this.#db`INSERT INTO totp (user_id, secret_enc) VALUES (${id}, ${this.crypt.encrypt(totpSecret, id)})`;
+      await this.#db.insert(Insert.into("totp").set("user_id", id).set("secret_enc", this.crypt.encrypt(totpSecret, id)));
     }
     const recoveryCodes: string[] = [];
     for (let i = 0; i < (u.recoveryCodes ?? 0); i++) {
       const code = base32(randomBytes(15));
-      await this.#db`INSERT INTO recovery_codes (user_id, code_hash) VALUES (${id}, ${sha256(code)})`;
+      await this.#db.insert(Insert.into("recovery_codes").set("user_id", id).set("code_hash", sha256(code)));
       recoveryCodes.push(code.match(/.{4}/g)!.join("-"));
     }
     return { id, username: u.username, name, email, password, totpSecret, recoveryCodes };
@@ -1452,16 +1425,16 @@ export class Stack {
 
   // An access row, written directly: no audit row and no event.
   async grant(userId: string, service: string, role: string, grantedBy = "host-cli"): Promise<void> {
-    await this.#db`
-      INSERT INTO access (user_id, service, role, granted_by) VALUES (${userId}, ${service}, ${role}, ${grantedBy})
-      ON CONFLICT (user_id, service) DO UPDATE SET role = EXCLUDED.role, granted_by = EXCLUDED.granted_by`;
+    await this.#db.insert(
+      Insert.into("access").set("user_id", userId).set("service", service).set("role", role).set("granted_by", grantedBy).onConflictUpdate(PRIMARY).updateExcluded(["role", "granted_by"]),
+    );
   }
 
   // A TOTP code the user's authenticator would show now. The replay guard is
   // reset first, so a test can sign in again within the same 30 seconds.
   async code(user: TestUser): Promise<string> {
     if (!user.totpSecret) throw new Error(`${user.username} has no TOTP secret`);
-    await this.#db`UPDATE totp SET last_step = 0 WHERE user_id = ${user.id}`;
+    await this.#db.update(Update.table("totp").key([user.id]).set("last_step", 0));
     return totp(user.totpSecret);
   }
 
@@ -1472,10 +1445,18 @@ export class Stack {
     const token = randomToken();
     const id = newId("ses");
     const amr = s.amr ?? ["pwd"];
-    await this.#db`
-      INSERT INTO sessions (id, user_id, token_hash, auth_time, amr, ip, user_agent, expires_at, ends_at)
-      VALUES (${id}, ${userId}, ${sha256(token)}, now() - make_interval(secs => ${s.authAge ?? 0}), ${this.#db.array(amr, "TEXT")},
-              ${s.ip ?? null}::inet, ${s.userAgent ?? null}, now() + ${s.expiresIn ?? "7 days"}::interval, now() + ${s.endsIn ?? "30 days"}::interval)`;
+    await this.#db.insert(
+      Insert.into("sessions")
+        .set("id", id)
+        .set("user_id", userId)
+        .set("token_hash", sha256(token))
+        .set("auth_time", now().sub(seconds(s.authAge ?? 0)))
+        .set("amr", amr)
+        .set("ip", s.ip ?? null)
+        .set("user_agent", s.userAgent ?? null)
+        .set("expires_at", now().add(seconds(s.expiresIn ?? 7 * 86400)))
+        .set("ends_at", now().add(seconds(s.endsIn ?? 30 * 86400))),
+    );
     const browser = this.browser();
     browser.cookies.set("__Host-auth", token);
     browser.sessionId = id;
@@ -1495,28 +1476,27 @@ export class Stack {
   // Rate-limit counters, single-use WebAuthn challenges and the rest of the
   // throttle table: emptied between tests that would otherwise share a limit.
   async resetLimits(): Promise<void> {
-    await this.#db`DELETE FROM throttle`;
+    await this.#db.delete(Delete.from("throttle"));
   }
 
   // ---------------------------------------------------------- reading state
 
   // The outbox, decoded: what was queued for each service, delivered or not.
   async outbox(service?: string): Promise<{ id: string; service: string; type: string; payload: Record<string, any>; claims: Record<string, any>; delivered: boolean; failed: boolean; attempts: number }[]> {
-    const rows: { id: string; service: string; token: string; delivered_at: Date | null; failed_at: Date | null; attempts: number }[] = await this
-      .#db`SELECT id::text AS id, service, token, delivered_at, failed_at, attempts FROM outbox ORDER BY id`;
+    const rows = await this.rows(Query.table("outbox").columns(["id", "service", "token", "delivered_at", "failed_at", "attempts"]));
     return rows
       .filter((r) => service === undefined || r.service === service)
       .map((r) => {
         const { claims } = decodeJwt(r.token);
         const [type, payload] = Object.entries(claims.events as Record<string, Record<string, any>>)[0]!;
-        return { id: r.id, service: r.service, type, payload, claims, delivered: r.delivered_at !== null, failed: r.failed_at !== null, attempts: r.attempts };
+        return { id: String(r.id), service: r.service, type, payload, claims, delivered: r.delivered_at !== null, failed: r.failed_at !== null, attempts: r.attempts };
       });
   }
 
   // Audit rows, oldest first, optionally of one action.
   async audit(action?: string): Promise<{ id: string; actor: string | null; action: string; user_id: string | null; ip: string | null; detail: Record<string, any> }[]> {
-    const rows = await this.#db`SELECT id::text AS id, actor, action, user_id, host(ip) AS ip, detail FROM audit ORDER BY id`;
-    return (rows as any[]).filter((r) => action === undefined || r.action === action);
+    const rows = await this.rows(Query.table("audit").columns(["id", "actor", "action", "user_id", "ip", "detail"]));
+    return rows.map((r) => ({ ...r, id: String(r.id) }) as any).filter((r) => action === undefined || r.action === action);
   }
 
   // The published signing keys.

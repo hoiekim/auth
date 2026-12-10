@@ -2,14 +2,14 @@
 //! create an account, or use the one they have, and get a role on a service.
 
 use chrono::{DateTime, Utc};
+use hoie_database_client::{col, now, seconds, Insert, KeyRange, Query, Row, Update};
 use serde_json::{json, Value};
-use tokio_postgres::Row;
 
 use crate::access::{put_access, Grant};
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::crypto::{new_id, random_token, sha256};
-use crate::db::{Tx, Q};
+use crate::db::{Columns, Tx, Q};
 use crate::emails::invite_email;
 use crate::error::{bail, http, Result};
 use crate::events::emit;
@@ -18,7 +18,7 @@ use crate::services::{Service, Signup};
 use crate::tokens::token_hash;
 use crate::util::{iso, iso_opt};
 
-const INVITE_SECONDS: f64 = 14.0 * 24.0 * 60.0 * 60.0;
+const INVITE_SECONDS: i64 = 14 * 24 * 60 * 60;
 
 pub struct InviteRow {
     pub id: String,
@@ -31,21 +31,26 @@ pub struct InviteRow {
     pub accepted_at: Option<DateTime<Utc>>,
 }
 
-pub const INVITE_COLUMNS: &str = "id, email, service, role, invited_by, expires_at, accepted_by, accepted_at";
+pub const INVITE_COLUMNS: [&str; 8] = ["id", "email", "service", "role", "invited_by", "expires_at", "accepted_by", "accepted_at"];
 
 impl InviteRow {
     pub fn from_row(r: &Row) -> Result<InviteRow> {
         Ok(InviteRow {
-            id: r.try_get("id")?,
-            email: r.try_get("email")?,
-            service: r.try_get("service")?,
-            role: r.try_get("role")?,
-            invited_by: r.try_get("invited_by")?,
-            expires_at: r.try_get("expires_at")?,
-            accepted_by: r.try_get("accepted_by")?,
-            accepted_at: r.try_get("accepted_at")?,
+            id: r.text("id")?,
+            email: r.text("email")?,
+            service: r.text("service")?,
+            role: r.text("role")?,
+            invited_by: r.text("invited_by")?,
+            expires_at: r.time("expires_at")?,
+            accepted_by: r.opt_text("accepted_by")?,
+            accepted_at: r.opt_time("accepted_at")?,
         })
     }
+}
+
+/// The live invitation with this token's hash.
+fn live(hash: Vec<u8>) -> Query {
+    Query::table("invites").index("invites_token_hash_key", KeyRange::eq([hash])).filter(col("accepted_at").is_null().and(col("expires_at").gt(now())))
 }
 
 pub fn invite_json(i: &InviteRow) -> Value {
@@ -71,17 +76,20 @@ pub async fn create_invite(tx: &Tx, app: &App, email: &str, service: &Service, r
         bail!(400, "invalid_request", "\"{role}\" is not a role of {}: use {}.", locked.name, locked.roles.join(", "));
     }
     let token = random_token();
-    let row = q
-        .one(
-            &format!(
-                "INSERT INTO invites (id, email, service, role, token_hash, invited_by, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
-                 RETURNING {INVITE_COLUMNS}"
-            ),
-            &[&new_id("inv"), &email, &service.name, &role, &sha256(token.as_bytes()), &actor, &INVITE_SECONDS],
+    let rows = q
+        .insert(
+            Insert::into("invites")
+                .set("id", new_id("inv"))
+                .set("email", email)
+                .set("service", service.name.as_str())
+                .set("role", role)
+                .set("token_hash", sha256(token.as_bytes()))
+                .set("invited_by", actor)
+                .set("expires_at", now() + seconds(INVITE_SECONDS))
+                .returning(INVITE_COLUMNS),
         )
         .await?;
-    let invite = InviteRow::from_row(&row)?;
+    let invite = InviteRow::from_row(rows.first().ok_or(crate::error::Error::Other("NoRowError"))?)?;
     audit(q, Audit::new(Some(actor), "invite.create").ip(ip).detail(json!({ "id": invite.id, "service": service.name, "role": role }))).await?;
     let (app, message) = (app.clone(), invite_email(&app.config.issuer, email, &service.name, &token));
     tx.after(move || app.mail(message));
@@ -89,7 +97,7 @@ pub async fn create_invite(tx: &Tx, app: &App, email: &str, service: &Service, r
 }
 
 pub async fn find_live_invite(q: Q<'_>, token: Option<&str>) -> Result<Option<InviteRow>> {
-    let row = q.first(&format!("SELECT {INVITE_COLUMNS} FROM invites WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > now()"), &[&token_hash(token)]).await?;
+    let row = q.first(live(token_hash(token)).columns(INVITE_COLUMNS)).await?;
     match row {
         Some(r) => Ok(Some(InviteRow::from_row(&r)?)),
         None => Ok(None),
@@ -102,12 +110,8 @@ pub async fn find_live_invite(q: Q<'_>, token: Option<&str>) -> Result<Option<In
 pub async fn accept_invite(tx: &Tx, app: &App, token: Option<&str>, user_id: &str, ip: Option<&str>) -> Result<InviteRow> {
     let q = tx.q();
     let hash = token_hash(token);
-    // The service's row is locked before the invitation's, the order in which
-    // a service's deletion takes them, so the two can't deadlock.
-    let pending: Option<String> = match q.first("SELECT service FROM invites WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > now()", &[&hash]).await? {
-        Some(r) => Some(r.try_get("service")?),
-        None => None,
-    };
+    // The service is checked as it is now, before the invitation is used.
+    let pending = q.first(live(hash.clone()).columns(["service"])).await?.map(|r| r.text("service")).transpose()?;
     let known = pending.as_deref().and_then(|name| app.services.get(name));
     let service = match known {
         Some(known) => match lock_service(q, known).await {
@@ -117,18 +121,9 @@ pub async fn accept_invite(tx: &Tx, app: &App, token: Option<&str>, user_id: &st
         },
         None => None,
     };
-    let row = q
-        .first(
-            &format!(
-                "UPDATE invites SET accepted_by = $2, accepted_at = now()
-                 WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > now()
-                 RETURNING {INVITE_COLUMNS}"
-            ),
-            &[&hash, &user_id],
-        )
-        .await?;
-    let Some(row) = row else { bail!(409, "conflict", "This invitation has expired or was already used.") };
-    let invite = InviteRow::from_row(&row)?;
+    let rows = q.update(Update::rows(live(hash)).set("accepted_by", user_id).set("accepted_at", now()).returning(INVITE_COLUMNS)).await?;
+    let Some(row) = rows.first() else { bail!(409, "conflict", "This invitation has expired or was already used.") };
+    let invite = InviteRow::from_row(row)?;
     let Some(service) = service.filter(|s| s.name == invite.service && s.signup != Signup::Closed && s.has_role(&invite.role)) else { bail!(409, "conflict", "This invitation is no longer valid.") };
     put_access(tx, app, &Grant { user_id, service: &service, role: &invite.role, actor: user_id, ip, reason: Some("invite"), never_lower: true }).await?;
     audit(q, Audit::new(Some(user_id), "invite.accept").user(Some(user_id)).ip(ip).detail(json!({ "id": invite.id, "service": service.name }))).await?;

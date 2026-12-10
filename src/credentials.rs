@@ -3,13 +3,13 @@
 //! row. Nothing of the secret is kept or shown after it is created.
 
 use chrono::{DateTime, Utc};
+use hoie_database_client::{call, col, count, minutes, now, val, Func, Insert, KeyRange, Query, Row, Timestamp, Update};
 use serde_json::{json, Value};
-use tokio_postgres::Row;
 
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::crypto::{new_id, random, sha256};
-use crate::db::Q;
+use crate::db::{texts, Columns, Q};
 use crate::error::{bail, Result};
 use crate::events::emit;
 use crate::registry::lock_service;
@@ -42,19 +42,19 @@ pub struct CredentialRow {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-const COLUMNS: &str = "id, kind, service, scopes, name, created_at, last_used_at, expires_at";
+const COLUMNS: [&str; 8] = ["id", "kind", "service", "scopes", "name", "created_at", "last_used_at", "expires_at"];
 
 impl CredentialRow {
     fn from_row(r: &Row) -> Result<CredentialRow> {
         Ok(CredentialRow {
-            id: r.try_get("id")?,
-            kind: r.try_get("kind")?,
-            service: r.try_get("service")?,
-            scopes: r.try_get("scopes")?,
-            name: r.try_get("name")?,
-            created_at: r.try_get("created_at")?,
-            last_used_at: r.try_get("last_used_at")?,
-            expires_at: r.try_get("expires_at")?,
+            id: r.text("id")?,
+            kind: r.text("kind")?,
+            service: r.text("service")?,
+            scopes: r.texts("scopes")?,
+            name: r.text("name")?,
+            created_at: r.time("created_at")?,
+            last_used_at: r.opt_time("last_used_at")?,
+            expires_at: r.opt_time("expires_at")?,
         })
     }
 }
@@ -205,26 +205,28 @@ pub async fn create_credential(q: Q<'_>, app: &App, c: &NewCredential<'_>) -> Re
         Some(n) => js_trim(n).to_string(),
         None => bail!(400, "invalid_request", "name is 1 to 100 characters, with no control characters."),
     };
-    let mut expires_at: Option<String> = None;
+    let mut expires_at: Option<Timestamp> = None;
     if c.kind == Kind::ApiKey {
         if let Some(given) = c.expires_at.filter(|v| !v.is_null()) {
             let Some(text) = given.as_str().filter(|t| parses_as_date(t)) else { bail!(400, "invalid_request", "expires_at must be an RFC 3339 timestamp.") };
             // A date the calendar doesn't have (30 February) reads as a later
-            // one above; Postgres knows better.
-            if !q.one("SELECT pg_input_is_valid($1, 'timestamptz') AS ok", &[&text]).await?.try_get::<_, bool>("ok")? {
-                bail!(400, "invalid_request", "expires_at must be an RFC 3339 timestamp.");
-            }
-            if !q.one("SELECT $1::text::timestamptz > now() AS ok", &[&text]).await?.try_get::<_, bool>("ok")? {
+            // one above; the database knows better.
+            let read = q.one(Query::row().select("at", call(Func::ParseTimestamp, [val(text)])).select("now", now())).await?;
+            let Some(at) = read.get::<Option<Timestamp>>("at")? else { bail!(400, "invalid_request", "expires_at must be an RFC 3339 timestamp.") };
+            if at.micros() <= read.get::<Timestamp>("now")?.micros() {
                 bail!(400, "invalid_request", "expires_at must be in the future.");
             }
-            expires_at = Some(text.to_string());
+            expires_at = Some(at);
         }
     }
-    if q.first("SELECT 1 FROM access WHERE user_id = $1 AND service = $2", &[&c.user_id, service]).await?.is_none() {
+    if !q.exists(Query::table("access").key([c.user_id, service.as_str()])).await? {
         bail!(403, "forbidden", "You need a role on {service} to create {label} for it.");
     }
-    let count: i32 = q.one("SELECT count(*)::int AS n FROM credentials WHERE user_id = $1 AND kind = $2 AND revoked_at IS NULL", &[&c.user_id, &c.kind.as_str()]).await?.try_get("n")?;
-    if count >= MAX_PER_USER {
+    let live = q
+        .one(Query::table("credentials").index("credentials_user", KeyRange::eq([c.user_id])).filter(col("kind").eq(c.kind.as_str()).and(col("revoked_at").is_null())).select("n", count()))
+        .await?
+        .int("n")?;
+    if live >= i64::from(MAX_PER_USER) {
         bail!(409, "conflict", "You have {MAX_PER_USER} {label}; revoke one first.");
     }
 
@@ -236,29 +238,46 @@ pub async fn create_credential(q: Q<'_>, app: &App, c: &NewCredential<'_>) -> Re
             None => bail!(500, "server_error", "API_KEY_PREFIX is not configured."),
         },
     };
-    let row = q
-        .one(
-            &format!(
-                "INSERT INTO credentials (id, user_id, kind, service, scopes, name, secret_hash, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::timestamptz)
-                 RETURNING {COLUMNS}"
-            ),
-            &[&id, &c.user_id, &c.kind.as_str(), service, &scopes, &name, &sha256(secret.as_bytes()), &expires_at],
+    let rows = q
+        .insert(
+            Insert::into("credentials")
+                .set("id", id.as_str())
+                .set("user_id", c.user_id)
+                .set("kind", c.kind.as_str())
+                .set("service", service.as_str())
+                .set("scopes", texts(&scopes))
+                .set("name", name)
+                .set("secret_hash", sha256(secret.as_bytes()))
+                .set("expires_at", expires_at)
+                .returning(COLUMNS),
         )
         .await?;
+    let row = rows.first().ok_or(crate::error::Error::Other("NoRowError"))?;
     audit(q, Audit::new(Some(c.actor), &format!("{}.create", c.kind.as_str())).user(Some(c.user_id)).ip(c.ip).detail(json!({ "id": id, "service": service, "scopes": scopes }))).await?;
-    Ok((CredentialRow::from_row(&row)?, secret))
+    Ok((CredentialRow::from_row(row)?, secret))
 }
 
 pub async fn list_credentials(q: Q<'_>, user_id: &str, kind: Kind) -> Result<Vec<CredentialRow>> {
-    let rows = q.query(&format!("SELECT {COLUMNS} FROM credentials WHERE user_id = $1 AND kind = $2 AND revoked_at IS NULL ORDER BY id"), &[&user_id, &kind.as_str()]).await?;
+    let rows = q
+        .query(
+            Query::table("credentials").index("credentials_user", KeyRange::eq([user_id])).filter(col("kind").eq(kind.as_str()).and(col("revoked_at").is_null())).order_by(col("id")).columns(COLUMNS),
+        )
+        .await?;
     rows.iter().map(CredentialRow::from_row).collect()
 }
 
 pub async fn revoke_credential(q: Q<'_>, app: &App, user_id: &str, kind: Kind, id: &str, actor: &str, ip: Option<&str>) -> Result<bool> {
-    let rows = q.query("UPDATE credentials SET revoked_at = now() WHERE id = $1 AND user_id = $2 AND kind = $3 AND revoked_at IS NULL RETURNING service", &[&id, &user_id, &kind.as_str()]).await?;
+    let rows = q
+        .update(
+            Update::table("credentials")
+                .key([id])
+                .filter(col("user_id").eq(user_id).and(col("kind").eq(kind.as_str())).and(col("revoked_at").is_null()))
+                .set("revoked_at", now())
+                .returning(["service"]),
+        )
+        .await?;
     let Some(row) = rows.first() else { return Ok(false) };
-    let service: String = row.try_get("service")?;
+    let service = row.text("service")?;
     audit(q, Audit::new(Some(actor), &format!("{}.revoke", kind.as_str())).user(Some(user_id)).ip(ip).detail(json!({ "id": id, "service": service }))).await?;
     emit(q, app, &service, "credential.revoked", json!({ "sub": user_id, "id": id })).await?;
     Ok(true)
@@ -282,25 +301,27 @@ pub async fn introspect_secret(q: Q<'_>, service: &str, secret: &str) -> Result<
     let hashes = candidate_hashes(secret);
     let row = q
         .first(
-            "SELECT c.id, c.user_id, c.scopes, u.username, a.role,
-                    c.last_used_at IS NULL OR c.last_used_at < now() - interval '1 minute' AS stale
-             FROM credentials c
-             JOIN users u ON u.id = c.user_id
-             JOIN access a ON a.user_id = c.user_id AND a.service = c.service
-             WHERE c.secret_hash IN ($1, $2)
-               AND c.service = $3
-               AND c.revoked_at IS NULL
-               AND (c.expires_at IS NULL OR c.expires_at > now())
-               AND u.disabled_at IS NULL",
-            &[&hashes[0], hashes.get(1).unwrap_or(&hashes[0]), &service],
+            Query::table("credentials")
+                .alias("c")
+                .index_ranges("credentials_secret_hash_key", hashes.iter().map(|h| KeyRange::eq([h.clone()])))
+                .filter(col("c.service").eq(service).and(col("c.revoked_at").is_null()).and(col("c.expires_at").is_null().or(col("c.expires_at").gt(now()))))
+                .join(Query::table("users").alias("u").key([col("c.user_id")]).filter(col("u.disabled_at").is_null()))
+                .join(Query::table("access").alias("a").key([col("c.user_id"), col("c.service")]))
+                .select("id", col("c.id"))
+                .select("user_id", col("c.user_id"))
+                .select("scopes", col("c.scopes"))
+                .select("username", col("u.username"))
+                .select("role", col("a.role"))
+                .select("stale", col("c.last_used_at").is_null().or(col("c.last_used_at").lt(now() - minutes(1))))
+                .limit(1),
         )
         .await?;
     let Some(row) = row else { return Ok(None) };
-    let id: String = row.try_get("id")?;
-    if row.try_get::<_, bool>("stale")? {
-        q.execute("UPDATE credentials SET last_used_at = now() WHERE id = $1", &[&id]).await?;
+    let id = row.text("id")?;
+    if row.flag("stale")? {
+        q.update(Update::table("credentials").key([id.as_str()]).set("last_used_at", now())).await?;
     }
-    Ok(Some(Introspected { id, user_id: row.try_get("user_id")?, username: row.try_get("username")?, scopes: row.try_get("scopes")?, role: row.try_get("role")? }))
+    Ok(Some(Introspected { id, user_id: row.text("user_id")?, username: row.text("username")?, scopes: row.texts("scopes")?, role: row.text("role")? }))
 }
 
 #[cfg(test)]

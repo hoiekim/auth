@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { SoftAuthenticator } from "./authenticator";
+import { Insert } from "@hoie/database-client";
 import { Browser, enabled, fromBase32, linkIn, newId, refusedAlert, Stack, totp, waitFor, type Mail, type ServerProcess, type TestUser } from "./harness";
 
 // The emails auth sends and how it sends them (docs/DESIGN.md §9.1, §11;
@@ -254,7 +255,7 @@ describe.skipIf(!enabled)("email", () => {
       test("a passkey was removed, named", async () => {
         const user = await stack.user({ username: unique("pkdel") });
         const id = newId("pk");
-        await stack.db`INSERT INTO passkeys (id, user_id, credential_id, public_key, name) VALUES (${id}, ${user.id}, ${randomBytes(16)}, ${Buffer.from([0xa0])}, 'Old key')`;
+        await stack.db.insert(Insert.into("passkeys").set("id", id).set("user_id", user.id).set("credential_id", randomBytes(16)).set("public_key", Buffer.from([0xa0])).set("name", "Old key"));
         const res = await (await stack.session(user, { amr: ["pwd", "mfa"] })).api("DELETE", `/v1/me/passkeys/${id}`);
         expect(res.status).toBe(204);
         await noticeTo(user, "a passkey was removed", "Name: Old key");
@@ -276,7 +277,7 @@ describe.skipIf(!enabled)("email", () => {
 
       test("a sign-in from a new device, naming the browser and the address", async () => {
         const user = await stack.user({ username: unique("device") });
-        await stack.db`INSERT INTO audit (actor, action, user_id, detail) VALUES (${user.id}, 'login.ok', ${user.id}, '{"device": "elsewhere"}')`;
+        await stack.db.insert(Insert.into("audit").set("actor", user.id).set("action", "login.ok").set("user_id", user.id).set("detail", { device: "elsewhere" }));
         const browser = stack.browser();
         const res = await browser.form("/login", { login: user.username, password: PASSWORD, return_to: "/account" }, { headers: { "User-Agent": "Example Browser/1.0" } });
         expect(res.status).toBe(303);

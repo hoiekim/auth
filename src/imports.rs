@@ -6,12 +6,14 @@
 
 use std::sync::Arc;
 
+use hoie_database_client::{coalesce, col, count, now, val, Insert, KeyRange, Query};
 use serde_json::{json, Map, Value};
 
 use crate::access::{put_access, Grant};
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::crypto::{is_id, new_id};
+use crate::db::{parse_time, texts, Columns};
 use crate::error::Result;
 use crate::mail::is_email_address;
 use crate::registry::lock_service;
@@ -268,18 +270,18 @@ pub async fn import_users(app: &App, text: &str, dry_run: bool) -> Result<(Vec<S
 
     // Against what auth already has, in two queries rather than one per line.
     if !usernames.is_empty() {
-        let names: Vec<&str> = usernames.iter().map(|(u, _)| u.as_str()).collect();
-        for r in &app.db().query("SELECT username FROM users WHERE username = ANY($1)", &[&names]).await? {
-            let taken: String = r.try_get("username")?;
+        let taken_names = Query::table("users").index_ranges("users_username_key", usernames.iter().map(|(u, _)| KeyRange::eq([u.as_str()]))).columns(["username"]);
+        for r in &app.db().query(taken_names).await? {
+            let taken = r.text("username")?;
             if let Some((_, n)) = usernames.iter().find(|(u, _)| *u == taken) {
                 problems.push(format!("line {n}: username is taken"));
             }
         }
     }
     if !emails.is_empty() {
-        let addresses: Vec<&str> = emails.iter().map(|(e, _)| e.as_str()).collect();
-        for r in &app.db().query("SELECT lower(email) AS email FROM users WHERE lower(email) = ANY($1)", &[&addresses]).await? {
-            let taken: String = r.try_get("email")?;
+        let taken_addresses = Query::table("users").index_ranges("users_email", emails.iter().map(|(e, _)| KeyRange::eq([val(e.as_str()).lower()]))).select("email", col("email").lower());
+        for r in &app.db().query(taken_addresses).await? {
+            let taken = r.text("email")?;
             if let Some((_, n)) = emails.iter().find(|(e, _)| *e == taken) {
                 problems.push(format!("line {n}: email is used by another account"));
             }
@@ -411,12 +413,13 @@ pub async fn import_api_keys(app: &App, service: &Service, text: &str, dry_run: 
         if owners.iter().any(|(o, _)| *o == k.owner) {
             continue;
         }
-        let by = if is_id(&k.owner) { "u.id" } else { "u.username" };
-        let row = app.db().first(&format!("SELECT u.id, a.role FROM users u LEFT JOIN access a ON a.user_id = u.id AND a.service = $1 WHERE {by} = $2"), &[&service.name, &k.owner]).await?;
+        let user = Query::table("users").alias("u");
+        let user = if is_id(&k.owner) { user.key([k.owner.as_str()]) } else { user.index("users_username_key", KeyRange::eq([k.owner.as_str()])) };
+        let row = app.db().first(user.left_join(Query::table("access").alias("a").key([col("u.id"), val(service.name.as_str())])).select("id", col("u.id")).select("role", col("a.role"))).await?;
         match row {
             None => problems.push(format!("line {}: owner is not a user", k.n)),
-            Some(r) if r.try_get::<_, Option<String>>("role")?.is_none() => problems.push(format!("line {}: owner has no role on {}", k.n, service.name)),
-            Some(r) => owners.push((k.owner.clone(), r.try_get("id")?)),
+            Some(r) if r.opt_text("role")?.is_none() => problems.push(format!("line {}: owner has no role on {}", k.n, service.name)),
+            Some(r) => owners.push((k.owner.clone(), r.text("id")?)),
         }
     }
     let user_of = |owner: &str| owners.iter().find(|(o, _)| o == owner).map(|(_, id)| id.as_str());
@@ -431,7 +434,8 @@ pub async fn import_api_keys(app: &App, service: &Service, text: &str, dry_run: 
         }
     }
     for (user_id, n) in &adding {
-        let held = i64::from(app.db().one("SELECT count(*)::int AS n FROM credentials WHERE user_id = $1 AND kind = 'api_key' AND revoked_at IS NULL", &[user_id]).await?.try_get::<_, i32>("n")?);
+        let live = Query::table("credentials").index("credentials_user", KeyRange::eq([user_id.as_str()])).filter(col("kind").eq("api_key").and(col("revoked_at").is_null()));
+        let held = app.db().one(live.select("n", count())).await?.int("n")?;
         if held + n > MAX_KEYS_PER_OWNER {
             if let Some(first) = checked.iter().find(|k| user_of(&k.owner) == Some(user_id.as_str())) {
                 problems.push(format!("line {}: owner would hold {} live API keys, more than {MAX_KEYS_PER_OWNER}", first.n, held + n));
@@ -439,9 +443,9 @@ pub async fn import_api_keys(app: &App, service: &Service, text: &str, dry_run: 
         }
     }
     if !hashes.is_empty() {
-        let keys: Vec<&str> = hashes.iter().map(|(h, _)| h.as_str()).collect();
-        for r in &app.db().query("SELECT encode(secret_hash, 'hex') AS h FROM credentials WHERE encode(secret_hash, 'hex') = ANY($1)", &[&keys]).await? {
-            let existing: String = r.try_get("h")?;
+        let known = Query::table("credentials").index_ranges("credentials_secret_hash_key", hashes.iter().filter_map(|(h, _)| from_hex(h)).map(|h| KeyRange::eq([h]))).columns(["secret_hash"]);
+        for r in &app.db().query(known).await? {
+            let existing = hex(&r.bytes("secret_hash")?);
             if let Some((_, n)) = hashes.iter().find(|(h, _)| *h == existing) {
                 problems.push(format!("line {n}: sha256 is already a credential"));
             }
@@ -459,13 +463,21 @@ pub async fn import_api_keys(app: &App, service: &Service, text: &str, dry_run: 
         for k in &checked {
             let id = new_id("key");
             let user_id = user_of(&k.owner).unwrap_or("");
+            let [expires_at, revoked_at, created_at, last_used_at] = k.times.each_ref().map(|t| parse_time(t.as_deref()));
             tx.q()
-                .execute(
-                    "INSERT INTO credentials (id, user_id, kind, service, scopes, name, secret_hash, created_at, last_used_at, expires_at, revoked_at)
-                     VALUES ($1, $2, 'api_key', $3, $4, $5, $6,
-                             COALESCE($7::text::timestamptz, now()), $8::text::timestamptz,
-                             $9::text::timestamptz, $10::text::timestamptz)",
-                    &[&id, &user_id, &service.name, &k.scopes, &k.name, &k.hash, &k.times[2], &k.times[3], &k.times[0], &k.times[1]],
+                .insert(
+                    Insert::into("credentials")
+                        .set("id", id.as_str())
+                        .set("user_id", user_id)
+                        .set("kind", "api_key")
+                        .set("service", service.name.as_str())
+                        .set("scopes", texts(&k.scopes))
+                        .set("name", k.name.as_str())
+                        .set("secret_hash", k.hash.clone())
+                        .set("created_at", coalesce([created_at, now()]))
+                        .set("last_used_at", last_used_at)
+                        .set("expires_at", expires_at)
+                        .set("revoked_at", revoked_at),
                 )
                 .await?;
             audit(tx.q(), Audit::new(Some(ACTOR), "api_key.create").user(Some(user_id)).detail(json!({ "id": id, "service": service.name, "scopes": k.scopes, "imported": true }))).await?;

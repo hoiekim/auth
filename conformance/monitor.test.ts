@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { col, IndexDef, Insert, now, Query, seconds, Update } from "@hoie/database-client";
 import { expectViolation } from "./contract";
 import { b64u, backChannel, Browser, defaultServices, enabled, MONITOR, MONITOR_TOKEN, newId, sha256, signInTo, Stack, waitFor, type ServerProcess, type TestUser } from "./harness";
 
@@ -344,8 +345,8 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
       expect(exit.code).toBe(0);
       expect(answeredAt).toBeGreaterThan(0);
       expect(exitedAt).toBeGreaterThanOrEqual(answeredAt);
-      const [row] = await stack.db`SELECT id FROM users WHERE username = ${username}`;
-      const title = `${row.id} was given auth:admin by host-cli`;
+      const userId: string = (await stack.row(Query.table("users").filter(col("username").eq(username)).columns(["id"])))!.id;
+      const title = `${userId} was given auth:admin by host-cli`;
       const [push, ...more] = stack.http.pushesOf(title);
       expect(more).toEqual([]);
       expect(JSON.parse(push!.body)).toEqual({
@@ -353,8 +354,8 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
         kind: "auth_access.changed",
         severity: "warning",
         title,
-        key: `auth_access.changed:${row.id}`,
-        fields: { user: row.id, role: "admin", actor: "host-cli" },
+        key: `auth_access.changed:${userId}`,
+        fields: { user: userId, role: "admin", actor: "host-cli" },
         notify: true,
       });
       expect(stack.http.pushesOf(`host-cli created ${username} with auth:admin`)).toHaveLength(1);
@@ -386,7 +387,7 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
     const { tokens } = await signInTo(stack, await stack.session(user), "tasks-ios");
     const refresh = () => backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token!, client_id: "tasks-ios" });
     expect((await refresh()).status).toBe(200);
-    await stack.db`UPDATE refresh_tokens SET rotated_at = now() - interval '31 seconds' WHERE token_hash = ${sha256(tokens.refresh_token!)}`;
+    await stack.db.update(Update.table("refresh_tokens").key([sha256(tokens.refresh_token!)]).set("rotated_at", now().sub(seconds(31))));
     expect((await refresh()).status).toBe(400);
     const title = `a reused refresh token ended a session family of ${user.id} (tasks-ios)`;
     const push = await waitFor(() => stack.http.pushesOf(title)[0], "the push");
@@ -408,16 +409,16 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
     stack.http.arranged.add(token);
     stack.http.onEvent = (e) => (e.token === token ? 500 : 204);
     try {
-      const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${token}) RETURNING id::int AS id`;
+      const id = Number((await stack.db.insert(Insert.into("outbox").set("service", "wiki").set("token", token).returning(["id"]))).one().get("id"));
       const title = "gave up delivering an event to wiki after 1 attempts";
-      const push = await waitFor(() => stack.http.pushesOf(title).find((p) => JSON.parse(p.body).fields.outbox_id === row.id), "the push", 8000);
+      const push = await waitFor(() => stack.http.pushesOf(title).find((p) => JSON.parse(p.body).fields.outbox_id === id), "the push", 8000);
       expect(JSON.parse(push.body)).toEqual({
         id: expect.stringMatching(ALERT_ID),
         kind: "event.given_up",
         severity: "error",
         title,
         key: "event.given_up:wiki",
-        fields: { service: "wiki", attempts: 1, outbox_id: row.id },
+        fields: { service: "wiki", attempts: 1, outbox_id: id },
         notify: true,
       });
     } finally {
@@ -428,11 +429,12 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
   test("an unhandled server error: an error under its key, naming the method, the route and the error", async () => {
     const browser = stack.browser();
     browser.cookies.set("__Host-auth", "a".repeat(43));
-    await stack.db.unsafe("ALTER TABLE sessions RENAME TO sessions_gone");
+    // The index a session lookup reads by is gone for one request.
+    await stack.db.dropIndex("sessions", "sessions_token_hash_key");
     try {
       expect((await browser.request("/v1/me")).status).toBe(500);
     } finally {
-      await stack.db.unsafe("ALTER TABLE sessions_gone RENAME TO sessions");
+      await stack.db.createIndex("sessions", new IndexDef("sessions_token_hash_key").on(["token_hash"]).unique());
     }
     const line = await waitFor(() => stack.logs.find((l) => /^GET v1\.me threw \w+$/.test(l)), "the log line");
     const thrown = line.slice("GET v1.me threw ".length);

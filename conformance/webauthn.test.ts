@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { col, Insert, KeyRange, minutes, now, Query, scalar, Update } from "@hoie/database-client";
 import { AT, BE, BS, type CborValue, ED, type Edits, encodeCbor, SoftAuthenticator, UP, UV } from "./authenticator";
 import { b64u, type Browser, enabled, errorOf, ID, newId, Stack } from "./harness";
 
@@ -78,7 +79,12 @@ describe.skipIf(!enabled)("passkeys", () => {
   }
 
   async function passkeysOf(userId: string) {
-    return (await stack.db`SELECT id, credential_id, public_key, sign_count, name, last_used_at FROM passkeys WHERE user_id = ${userId} ORDER BY created_at`) as any[];
+    return (await stack.rows(
+      Query.table("passkeys")
+        .index("passkeys_user", KeyRange.eq([userId]))
+        .orderBy(col("created_at"))
+        .columns(["id", "credential_id", "public_key", "sign_count", "name", "last_used_at"]),
+    )) as any[];
   }
 
   // A sign-in through /login/passkey, from a browser of its own.
@@ -183,7 +189,7 @@ describe.skipIf(!enabled)("passkeys", () => {
       expect(res.status).toBe(201);
       const body = (await res.json()) as Record<string, any>;
       const [row] = await passkeysOf(user.id);
-      const [created] = await stack.db`SELECT created_at FROM passkeys WHERE id = ${body.id}`;
+      const created = (await stack.row(Query.table("passkeys").key([body.id]).columns(["created_at"])))!;
       expect(body).toEqual({ id: row.id, name: "Passkey", created_at: created.created_at.toISOString(), last_used_at: null });
       expect(body.id).toMatch(ID);
       expect(body.id).toStartWith("pk_");
@@ -548,7 +554,14 @@ describe.skipIf(!enabled)("passkeys", () => {
 
     test("a session from a passkey sign-in has the second factor", async () => {
       const { browser } = await signedIn("swk", {}, { amr: ["swk", "user", "mfa"] });
-      await stack.db`INSERT INTO passkeys (id, user_id, credential_id, public_key, name) VALUES (${newId("pk")}, (SELECT user_id FROM sessions WHERE id = ${browser.sessionId}), ${randomBytes(16)}, ${Buffer.from([0xa0])}, 'Old')`;
+      await stack.db.insert(
+        Insert.into("passkeys")
+          .set("id", newId("pk"))
+          .set("user_id", scalar(Query.table("sessions").key([browser.sessionId!]).columns(["user_id"])))
+          .set("credential_id", randomBytes(16))
+          .set("public_key", Buffer.from([0xa0]))
+          .set("name", "Old"),
+      );
       expect((await register(browser, new SoftAuthenticator())).status).toBe(201);
     });
 
@@ -565,16 +578,16 @@ describe.skipIf(!enabled)("passkeys", () => {
       const { user, browser } = await signedIn("list", {}, { amr: TWO_FACTORS });
       const a = (await (await register(browser, new SoftAuthenticator(-7), {}, { name: "First" })).json()) as any;
       const b = (await (await register(browser, new SoftAuthenticator(-8), {}, { name: "Second" })).json()) as any;
-      await stack.db`UPDATE passkeys SET created_at = now() - interval '1 minute' WHERE id = ${a.id}`;
+      await stack.db.update(Update.table("passkeys").key([a.id]).set("created_at", now().sub(minutes(1))));
       const other = await signedIn("list-other");
       await register(other.browser, new SoftAuthenticator());
       const res = await browser.api("GET", "/v1/me/passkeys");
       expect(res.status).toBe(200);
-      const rows = await stack.db`SELECT id, created_at FROM passkeys WHERE user_id = ${user.id} ORDER BY created_at`;
+      const rows = await stack.rows(Query.table("passkeys").index("passkeys_user", KeyRange.eq([user.id])).orderBy(col("created_at")).columns(["id", "created_at"]));
       expect(await res.json()).toEqual({
         items: [
-          { id: a.id, name: "First", created_at: (rows as any[])[0].created_at.toISOString(), last_used_at: null },
-          { id: b.id, name: "Second", created_at: (rows as any[])[1].created_at.toISOString(), last_used_at: null },
+          { id: a.id, name: "First", created_at: rows[0]!.created_at.toISOString(), last_used_at: null },
+          { id: b.id, name: "Second", created_at: rows[1]!.created_at.toISOString(), last_used_at: null },
         ],
         next: null,
       });
@@ -643,7 +656,7 @@ describe.skipIf(!enabled)("passkeys", () => {
       expect(cookies).toContain("__Host-webauthn=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0");
       const meRes = await browser.api("GET", "/v1/me");
       expect(((await meRes.json()) as any).id).toBe(user.id);
-      const [session] = await stack.db`SELECT amr FROM sessions WHERE user_id = ${user.id} AND id <> ${owner.sessionId}`;
+      const session = (await stack.row(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])).filter(col("id").ne(owner.sessionId!)).columns(["amr"])))!;
       expect(session.amr).toEqual(["swk", "user", "mfa"]);
       const [row] = await passkeysOf(user.id);
       expect(row.id).toBe(id);
@@ -725,7 +738,7 @@ describe.skipIf(!enabled)("passkeys", () => {
       const { user, browser } = await signedIn("disabledpk");
       const auth = new SoftAuthenticator();
       await register(browser, auth);
-      await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("disabled_at", now()));
       await expectError((await passkeySignIn(auth)).res, 401, "unauthorized", "That passkey sign-in didn't work.");
     });
 

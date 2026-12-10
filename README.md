@@ -45,7 +45,7 @@ Phases 1 to 3 of [`docs/DESIGN.md`](docs/DESIGN.md) §13 are built:
   services file, one role per user per service, invitations,
   bot users, and the management API with its scoped calls for apps that
   manage their own members.
-- **Events** to apps through a Postgres outbox; the audit log; alerts; rate
+- **Events** to apps through an outbox in its database; the audit log; alerts; rate
   limits shared across copies; hourly housekeeping.
 - **Pages** for sign-in, sign-up, invitations, activation, reset, the account
   and administration; the break-glass CLI; and
@@ -57,12 +57,13 @@ not built, as §3 decides for v1.
 ## The server
 
 The server is one Rust binary (`docs/DESIGN.md` §16): [`src/`](src) holds
-its code, with the migrations in `src/migrations` and the pages' assets in
-`src/assets`, both built in. Its image is [`Dockerfile`](Dockerfile); its
+its code, with its schema in `src/schema.rs` and the pages' assets in
+`src/assets`, both built in. It keeps its data in
+[hoie-database](https://github.com/hoiekim/database). Its image is [`Dockerfile`](Dockerfile); its
 break-glass CLI is `auth cli`.
 
 [`conformance/`](conformance) holds it to its behaviour: tests that start the
-server as a process and reach it only over HTTP, SMTP, the CLI and Postgres.
+server as a process and reach it only over HTTP, SMTP, the CLI and the database.
 [`conformance/README.md`](conformance/README.md) says how they check what it
 answers and what it sends out.
 
@@ -77,7 +78,7 @@ deployment.
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `PORT` | no | `3000` | HTTP listen port |
-| `DATABASE_URL` | yes | — | Postgres connection string for the auth database |
+| `DATABASE_URL` | yes | — | The auth database, `database://<database>:<password>@host[:5454]` (`docs/DEPLOYMENT.md` §3) |
 | `ISSUER_URL` | yes | — | auth's own origin, the tokens' `iss` |
 | `SERVICES_FILE` | no | none | Path to a services file, whose services are read-only on the admin page (`docs/DESIGN.md` §6.2) |
 | `AUTH_ENCRYPTION_KEY` | yes | — | 32 bytes, base64, optionally as `v<N>:<base64>`; encrypts signing keys and TOTP secrets |
@@ -92,12 +93,16 @@ deployment.
 | `MONITOR_EVENTS_URL` | no | — | A monitor's events endpoint, which takes each alert first as a JSON event (`docs/DESIGN.md` §11); one it doesn't take, a `503` or `429` for its limits included, goes to `ALERT_WEBHOOK_URL` |
 | `MONITOR_EVENTS_TOKEN` | with `MONITOR_EVENTS_URL` | — | The bearer token the monitor knows this deployment by, minted on its side (`openssl rand -hex 32`) |
 | `BREACHED_PASSWORDS_URL` | no | `https://api.pwnedpasswords.com/range` | The range API the breached-password check asks, for a deployment that mirrors it |
-| `TEST_DATABASE_URL` | tests only | — | A Postgres the database tests use; each test file makes and drops a schema of its own, and they skip without it |
+| `TEST_DATABASE_URL` | tests only | — | The administrator's URL of a hoie-database server the tests make databases on, `database://:<admin password>@host:5454`; each test stack makes and drops one of its own, and they skip without it |
+| `TEST_POSTGRES_URL` | tests only | — | A Postgres the cutover script's test (`scripts/migrate-from-postgres.test.ts`) makes a schema in; skipped without it |
 
 ## Development
 
 Requires rustup, which installs the toolchain `rust-toolchain.toml` pins by
-itself, and Postgres 16; the tests in `conformance/` and `client/` also need
+itself, and a hoie-database server (`docker run -p 5454:5454 -e
+DATABASE_ADMIN_PASSWORD=admin hoie/database:0.1.5`, then `docker exec -e
+DATABASE_PASSWORD=auth <container> database create auth`); the tests in
+`conformance/` and `client/` also need
 Bun 1.4.4, the version `packageManager` in `package.json` pins.
 
 ```sh
@@ -108,7 +113,7 @@ cargo run --release -- cli help     # its break-glass CLI
 cargo fmt --check && cargo clippy --release -- -D warnings && cargo test --release
 bun install
 bun run typecheck
-TEST_DATABASE_URL=postgres://auth:auth@localhost:5432/auth bun run test   # the unit tests, then conformance/ against the server built, and the client's
+TEST_DATABASE_URL=database://:admin@localhost:5454 bun run test   # the unit tests, then conformance/ against the server built, and the client's
 ```
 
 `SMTP_URL` may point at a local mail catcher on a loopback port without TLS.
@@ -132,11 +137,12 @@ cargo run --release -- cli help
 3. **Open a PR against `main`.** Start the description with a
    `## Design alignment` section naming the sections it implements or
    changes, then a summary. CI (format, lint, typecheck, unit tests and the
-   conformance suite against Postgres; the image built, started and stopped)
-   must be green.
-4. **Migrations are expand-only.** Never edit or drop an applied migration;
-   add a new one. During a deploy the previous image runs against the new
-   schema.
+   conformance suite against hoie-database; the image built, started and
+   stopped) must be green.
+4. **The schema only grows.** `src/schema.rs` declares it whole: add a
+   table, a nullable or defaulted column, or an index; never rename, drop or
+   change one, and declare a new table's foreign keys and checks with it.
+   During a deploy the previous image runs against the new schema.
 5. **No secret in a log, an error or a response.** Passwords, codes, tokens,
    keys, cookies, `Authorization` headers and connection strings
    (`docs/DESIGN.md` §9.3).

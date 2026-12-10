@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { col, count, Delete, Insert, KeyRange, now, Query, Update } from "@hoie/database-client";
 import { randomBytes } from "node:crypto";
 import { backChannel, basic, CLI, Crypt, enabled, hashPassword, ID, nest, newId, sha256, Stack, type Exit } from "./harness";
 
@@ -33,7 +34,7 @@ const HELP = `usage: ${CLI} <command>
       Adds an app's existing API keys from JSON Lines: {"owner" (sub or username), "sha256",
       "scopes", "name"?, "expires_at"?, "revoked_at"?, "created_at"?, "last_used_at"?}.
       Both imports check every line first and write all or nothing; - reads standard input.
-  migrate                        Applies pending migrations (the server does this at start).
+  migrate                        Brings the schema up to date (the server does this at start).
 `;
 
 const PASSWORD = "correct horse battery";
@@ -63,7 +64,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
 
   const cli = (args: string[], opts: { stdin?: string; env?: Record<string, string | undefined> } = {}) => stack.cli(args, opts);
   const userRow = async (username: string) => {
-    const [row] = await stack.db`SELECT * FROM users WHERE username = ${username}`;
+    const row = await stack.row(Query.table("users").filter(col("username").eq(username)));
     return row as { id: string; username: string; name: string; email: string | null; kind: string; owner_id: string | null; password_hash: string | null; disabled_at: Date | null; email_verified_at: Date | null } | undefined;
   };
   const auditOf = async (userId: string) => (await stack.audit()).filter((a) => a.user_id === userId).map((a) => ({ actor: a.actor, action: a.action, detail: a.detail }));
@@ -165,7 +166,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const exit = await cli(["user", "create", "--username", username, "--email", `${username}@example.com`, "--access", "wiki:member", "--print-link"]);
       expect(exit.code).toBe(0);
       const row = (await userRow(username))!;
-      const access = await stack.db`SELECT service, role, granted_by FROM access WHERE user_id = ${row.id}`;
+      const access = await stack.rows(Query.table("access").range(KeyRange.eq([row.id])).columns(["service", "role", "granted_by"]));
       expect(access).toEqual([{ service: "wiki", role: "member", granted_by: "host-cli" }]);
       expect(await auditOf(row.id)).toEqual([
         { actor: "host-cli", action: "user.create", detail: { username, kind: "person" } },
@@ -181,7 +182,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const exit = await cli(["user", "create", "--username", username, "--email", `${username}@example.com`, "--access", "wiki:admin", "--access", "tasks:user", "--access", "notes:reader", "--print-link"]);
       expect(exit.code).toBe(0);
       const row = (await userRow(username))!;
-      const access = await stack.db`SELECT service, role FROM access WHERE user_id = ${row.id} ORDER BY service`;
+      const access = await stack.rows(Query.table("access").range(KeyRange.eq([row.id])).orderBy(col("service")).columns(["service", "role"]));
       expect(access).toEqual([
         { service: "notes", role: "reader" },
         { service: "tasks", role: "user" },
@@ -196,7 +197,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const username = unique("root");
       expect((await cli(["user", "create", "--username", username, "--email", `${username}@example.com`, "--access", "auth:admin", "--print-link"])).code).toBe(0);
       const row = (await userRow(username))!;
-      expect(await stack.db`SELECT service, role, granted_by FROM access WHERE user_id = ${row.id}`).toEqual([{ service: "auth", role: "admin", granted_by: "host-cli" }]);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([row.id])).columns(["service", "role", "granted_by"]))).toEqual([{ service: "auth", role: "admin", granted_by: "host-cli" }]);
       await stack.http.waitForAlert(`auth (break-glass CLI): created ${username} with auth:admin`);
     });
 
@@ -328,16 +329,14 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
   describe("user clear-mfa", () => {
     test("removes every second factor, ends every session, mails a notice, audits and alerts", async () => {
       const user = await stack.user({ username: unique("nina"), totp: true, recoveryCodes: 3 });
-      await stack.db`
-        INSERT INTO passkeys (id, user_id, credential_id, public_key, name)
-        VALUES (${newId("pk")}, ${user.id}, ${randomBytes(16)}, ${randomBytes(32)}, 'Laptop')`;
+      await stack.db.insert(Insert.into("passkeys").set("id", newId("pk")).set("user_id", user.id).set("credential_id", randomBytes(16)).set("public_key", randomBytes(32)).set("name", "Laptop"));
       const a = await stack.session(user, { amr: ["pwd", "otp", "mfa"] });
       await stack.session(user);
       expect((await a.get("/v1/me")).status).toBe(200);
       const exit = await cli(["user", "clear-mfa", user.username]);
       expectExit(exit, 0, [`cleared the second factors of ${user.username} and signed them out`, `emailed ${user.email}`]);
       for (const table of ["totp", "passkeys", "recovery_codes", "sessions"]) {
-        expect(await stack.db.unsafe(`SELECT 1 FROM ${table} WHERE user_id = $1`, [user.id])).toHaveLength(0);
+        expect(await stack.rows(Query.table(table).filter(col("user_id").eq(user.id)))).toHaveLength(0);
       }
       expect((await a.get("/v1/me")).status).toBe(401);
       expect(await auditOf(user.id)).toEqual([{ actor: "host-cli", action: "mfa.cleared", detail: {} }]);
@@ -364,9 +363,9 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const user = await stack.user({ username: unique("paul"), access: { wiki: "member" } });
       const browser = await stack.session(user);
       expectExit(await cli(["user", "disable", user.username]), 0, [`disabled ${user.username}`]);
-      const [row] = await stack.db`SELECT disabled_at FROM users WHERE id = ${user.id}`;
-      expect(row.disabled_at).not.toBeNull();
-      expect(await stack.db`SELECT 1 FROM sessions WHERE user_id = ${user.id}`).toHaveLength(0);
+      const row = await stack.row(Query.table("users").key([user.id]).columns(["disabled_at"]));
+      expect(row!.disabled_at).not.toBeNull();
+      expect(await stack.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])))).toHaveLength(0);
       expect((await browser.get("/v1/me")).status).toBe(401);
       const events = (await stack.outbox()).filter((e) => e.payload.sub === user.id);
       expect(events.map((e) => [e.service, e.type, e.payload]).sort()).toEqual([
@@ -382,8 +381,8 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       expect((await stack.outbox()).filter((e) => e.payload.sub === user.id)).toHaveLength(3);
 
       expectExit(await cli(["user", "enable", user.username]), 0, [`enabled ${user.username}`]);
-      const [after] = await stack.db`SELECT disabled_at FROM users WHERE id = ${user.id}`;
-      expect(after.disabled_at).toBeNull();
+      const after = await stack.row(Query.table("users").key([user.id]).columns(["disabled_at"]));
+      expect(after!.disabled_at).toBeNull();
       await stack.http.waitForAlert(`auth (break-glass CLI): enabled ${user.username}`);
       expectExit(await cli(["user", "enable", user.username]), 0, [`enabled ${user.username}`]);
       expect(await auditOf(user.id)).toEqual([
@@ -391,7 +390,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
         { actor: "host-cli", action: "user.enable", detail: {} },
       ]);
       expect((await stack.outbox()).filter((e) => e.payload.sub === user.id)).toHaveLength(3);
-      expect(await stack.db`SELECT role FROM access WHERE user_id = ${user.id}`).toEqual([{ role: "member" }]);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])).columns(["role"]))).toEqual([{ role: "member" }]);
     });
 
     test.each(["disable", "enable"])("%s refuses an unknown user", async (command) => {
@@ -442,15 +441,15 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const done = await stack.browser().form("/reset/confirm", { token: link.searchParams.get("token")!, password });
       expect(done.status).toBe(303);
       expect(done.headers.get("Location")).toBe(`/login?${new URLSearchParams({ login_hint: user.username, notice: "reset" })}`);
-      const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${user.id}`;
-      expect(await Bun.password.verify(password, row.password_hash)).toBe(true);
+      const row = await stack.row(Query.table("users").key([user.id]).columns(["password_hash"]));
+      expect(await Bun.password.verify(password, row!.password_hash)).toBe(true);
     });
 
     test("a link made with no address stops working once the account has one", async () => {
       const user = await stack.user({ username: unique("sid"), email: null });
       const exit = await cli(["user", "reset-link", user.username, "--print-link"]);
       const link = new URL(exit.out[0]!.slice(exit.out[0]!.indexOf("http")));
-      await stack.db`UPDATE users SET email = 'sid-new@example.com' WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("email", "sid-new@example.com"));
       expect((await stack.browser().get(link.pathname + link.search)).status).toBe(404);
     });
 
@@ -475,7 +474,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const second = a.out[0]!;
       expect(await authenticates("mailbox", second)).toBe(true);
       expect(await authenticates("mailbox", first)).toBe(true);
-      const [stored] = await stack.db`SELECT secret_hash FROM client_secrets WHERE client_id = 'mailbox' AND secret_hash = ${sha256(second)}`;
+      const stored = await stack.row(Query.table("client_secrets").key(["mailbox", sha256(second)]).columns(["secret_hash"]));
       expect(stored).toBeDefined();
       await stack.http.waitForAlert("auth (break-glass CLI): made a new secret for the client mailbox");
       const audit = (await stack.audit("client.secret")).at(-1)!;
@@ -498,10 +497,11 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       await stack.clientSecret("notes");
       await stack.clientSecret("notes");
       await stack.clientSecret("notes");
-      const [live] = await stack.db`SELECT count(*)::int AS n FROM client_secrets WHERE client_id = 'notes' AND revoked_at IS NULL`;
+      const liveSecrets = Query.table("client_secrets").range(KeyRange.eq(["notes"])).filter(col("revoked_at").isNull()).select("n", count());
+      const live = (await stack.row(liveSecrets))!;
       expect(live.n).toBeGreaterThanOrEqual(3);
       expectExit(await cli(["client", "retire-old-secrets", "notes"]), 0, [`retired ${live.n - 1} old secret(s) of notes`]);
-      expect((await stack.db`SELECT count(*)::int AS n FROM client_secrets WHERE client_id = 'notes' AND revoked_at IS NULL`)[0].n).toBe(1);
+      expect((await stack.row(liveSecrets))!.n).toBe(1);
     });
 
     test.each([
@@ -517,10 +517,14 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
     test("a registered service's client gets a secret too", async () => {
       const other = await Stack.start({ services: null });
       try {
-        await other.db`INSERT INTO services (name, roles, mfa_roles, signup, created_by) VALUES ('notes', '{reader}', '{}', 'closed', 'host-cli')`;
-        await other.db`INSERT INTO clients (id, service, type, redirect_uris) VALUES ('notes', 'notes', 'confidential', '{https://notes.example.com/auth/callback}'),
-                                                                                   ('notes-ios', 'notes', 'public', '{com.example.notes:/auth/callback}')`;
-        await other.db`UPDATE services_revision SET revision = revision + 1`;
+        await other.db.insert(Insert.into("services").set("name", "notes").set("roles", ["reader"]).set("mfa_roles", []).set("signup", "closed").set("created_by", "host-cli"));
+        await other.db.insert(
+          Insert.into("clients")
+            .columns(["id", "service", "type", "redirect_uris"])
+            .values(["notes", "notes", "confidential", ["https://notes.example.com/auth/callback"]])
+            .values(["notes-ios", "notes", "public", ["com.example.notes:/auth/callback"]]),
+        );
+        await other.db.update(Update.table("services_revision").set("revision", col("revision").add(1)));
         const exit = await other.cli(["client", "secret", "notes"]);
         expect(exit.code).toBe(0);
         const res = await backChannel(other, "/oauth/introspect", { token: "x" }, basic("notes", exit.out[0]!));
@@ -546,7 +550,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
         // A row under a key this deployment doesn't have.
         const c = await e.user({ username: "carol" });
         const v3 = new Crypt(Buffer.alloc(32, 3), 3);
-        await e.db`INSERT INTO totp (user_id, secret_enc) VALUES (${c.id}, ${v3.encrypt(randomBytes(20), c.id)})`;
+        await e.db.insert(Insert.into("totp").set("user_id", c.id).set("secret_enc", v3.encrypt(randomBytes(20), c.id)));
         expectExit(await e.cli(["encryption", "status"], { env: v2 }), 0, [
           "TOTP secrets: v1: 2, v3: 1 (1 no configured key can read)",
           "signing keys: v1: 1",
@@ -567,11 +571,11 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
         // Rewritten under v2 with the row id as additional data.
         const crypt2 = new Crypt(Buffer.alloc(32, 9), 2);
         for (const u of [a, b]) {
-          const [row] = await e.db`SELECT secret_enc FROM totp WHERE user_id = ${u.id}`;
+          const row = (await e.row(Query.table("totp").key([u.id]).columns(["secret_enc"])))!;
           expect(Buffer.from(row.secret_enc).subarray(0, 3).toString()).toBe("v2:");
           expect(crypt2.decrypt(row.secret_enc, u.id).equals(u.totpSecret!)).toBe(true);
         }
-        const [signing] = await e.db`SELECT kid, private_key_enc FROM signing_keys`;
+        const signing = (await e.row(Query.table("signing_keys").columns(["kid", "private_key_enc"])))!;
         expect(crypt2.decrypt(signing.private_key_enc, signing.kid).length).toBeGreaterThan(0);
         expectExit(await e.cli(["encryption", "status"], { env: v2 }), 0, [
           "TOTP secrets: v2: 2, v3: 1 (1 no configured key can read)",
@@ -581,16 +585,16 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
 
         // A value with no version at all.
         const d = await e.user({ username: "dave" });
-        await e.db`INSERT INTO totp (user_id, secret_enc) VALUES (${d.id}, '\\x00010203'::bytea)`;
+        await e.db.insert(Insert.into("totp").set("user_id", d.id).set("secret_enc", Buffer.from([0, 1, 2, 3])));
         expectExit(await e.cli(["encryption", "status"], { env: v2 }), 0, [
           "TOTP secrets: v2: 2, v3: 1, no version: 1 (2 no configured key can read)",
           "signing keys: v2: 1",
           "AUTH_ENCRYPTION_KEY is v2",
         ]);
-        await e.db`DELETE FROM totp WHERE user_id = ${d.id}`;
+        await e.db.delete(Delete.from("totp").key([d.id]));
 
         // Once it's gone, a second run has nothing left to do.
-        await e.db`DELETE FROM totp WHERE user_id = ${c.id}`;
+        await e.db.delete(Delete.from("totp").key([c.id]));
         expectExit(await e.cli(["encryption", "reencrypt"], { env: v2 }), 0, ["TOTP secrets: 0 rewritten under v2, 2 already were", "signing keys: 0 rewritten under v2, 1 already were"]);
         await e.http.waitForAlert(/^auth \(break-glass CLI\): re-encrypted 0 values under key v2$/);
         expect((await e.audit("encryption.reencrypt")).at(-1)).toMatchObject({ detail: { version: 2, rewritten: 0, failed: 0 } });
@@ -727,7 +731,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       expect(one).toMatchObject({ name: "Imported One", email: `${u1}@example.com`, kind: "person", password_hash: null });
       expect(one.email_verified_at).not.toBeNull();
       expect((await userRow(u2))!.email_verified_at).toBeNull();
-      expect(await stack.db`SELECT service, role, granted_by FROM access WHERE user_id = ${one.id} ORDER BY service`).toEqual([
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([one.id])).orderBy(col("service")).columns(["service", "role", "granted_by"]))).toEqual([
         { service: "tasks", role: "user", granted_by: "host-cli" },
         { service: "wiki", role: "member", granted_by: "host-cli" },
       ]);
@@ -908,7 +912,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       ]);
       expect(exit.stdout).not.toContain(dup);
       expect(exit.stdout).not.toContain("abc123");
-      expect(await stack.db`SELECT 1 FROM credentials WHERE secret_hash = ${Buffer.from(dup, "hex")}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").filter(col("secret_hash").eq(Buffer.from(dup, "hex"))))).toHaveLength(0);
     });
 
     test.each([
@@ -952,16 +956,19 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       expectExit(await run(input), 0, ["imported 6 API keys"]);
       await stack.http.waitForAlert(/^auth \(break-glass CLI\): imported 6 API keys$/);
 
-      const rows = await stack.db`
-        SELECT id, user_id, kind, service, scopes, name, created_at, last_used_at, expires_at, revoked_at FROM credentials
-        WHERE user_id = ${owner.id} OR user_id = ${other.id} ORDER BY id`;
+      const rows = await stack.rows(
+        Query.table("credentials")
+          .filter(col("user_id").eq(owner.id).or(col("user_id").eq(other.id)))
+          .orderBy(col("id"))
+          .columns(["id", "user_id", "kind", "service", "scopes", "name", "created_at", "last_used_at", "expires_at", "revoked_at"]),
+      );
       expect(rows).toHaveLength(6);
-      const first = rows[0];
+      const first = rows[0]!;
       expect(first.id).toMatch(/^key_/);
       expect(first).toMatchObject({ user_id: owner.id, kind: "api_key", service: "tasks", scopes: ["tasks:read"], name: "CI key" });
       expect(first.created_at.toISOString()).toBe("2024-05-06T07:08:09.000Z");
       expect(rows[1]).toMatchObject({ user_id: other.id, scopes: ["tasks:write", "tasks:read"], name: "imported" });
-      expect(rows[4].revoked_at.toISOString()).toBe("2024-12-31T23:00:00.000Z");
+      expect(rows[4]!.revoked_at.toISOString()).toBe("2024-12-31T23:00:00.000Z");
       const audits = (await stack.audit("api_key.create")).filter((a) => a.user_id === owner.id);
       expect(audits[0]).toMatchObject({ actor: "host-cli", detail: { id: first.id, service: "tasks", scopes: ["tasks:read"], imported: true } });
 
@@ -978,12 +985,11 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
 
     test("an owner holds at most 100 live keys, imported and existing together; revoked ones don't count", async () => {
       const owner = await stack.user({ username: unique("many"), access: { tasks: "user" } });
+      const credential = () => Insert.into("credentials").set("id", newId("key")).set("user_id", owner.id).set("kind", "api_key").set("service", "tasks").set("scopes", ["tasks:read"]).set("name", "k").set("secret_hash", randomBytes(32));
       for (let i = 0; i < 98; i++) {
-        await stack.db`INSERT INTO credentials (id, user_id, kind, service, scopes, name, secret_hash)
-                       VALUES (${newId("key")}, ${owner.id}, 'api_key', 'tasks', '{tasks:read}', 'k', ${randomBytes(32)})`;
+        await stack.db.insert(credential());
       }
-      await stack.db`INSERT INTO credentials (id, user_id, kind, service, scopes, name, secret_hash, revoked_at)
-                     VALUES (${newId("key")}, ${owner.id}, 'api_key', 'tasks', '{tasks:read}', 'k', ${randomBytes(32)}, now())`;
+      await stack.db.insert(credential().set("revoked_at", now()));
       const line = (more: Record<string, unknown> = {}) => ({ owner: owner.username, sha256: hex(randomBytes(8).toString("hex")), scopes: ["tasks:read"], ...more });
       const other = await stack.user({ username: unique("few"), access: { tasks: "user" } });
       expectExit(await run(lines({ owner: other.username, sha256: hex(randomBytes(8).toString("hex")), scopes: ["tasks:read"] }, line(), line(), line()), "--dry-run"), 1, [
@@ -997,7 +1003,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const owner = await stack.user({ username: unique("dry"), access: { tasks: "user" } });
       const secret = randomBytes(8).toString("hex");
       expectExit(await run(lines({ owner: owner.username, sha256: hex(secret), scopes: ["tasks:read"] }), "--dry-run"), 0, ["every line passed; nothing written (--dry-run)"]);
-      expect(await stack.db`SELECT 1 FROM credentials WHERE user_id = ${owner.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").index("credentials_user", KeyRange.eq([owner.id])))).toHaveLength(0);
     });
 
     test("a file is read as well as standard input", async () => {
@@ -1008,14 +1014,39 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
   });
 
   describe("migrate", () => {
-    test("applies every migration to an empty schema, then has nothing to do; it makes no signing key", async () => {
+    // Every table the schema declares (src/schema.rs), in the order it declares them.
+    const TABLES = [
+      "users",
+      "identities",
+      "access",
+      "totp",
+      "passkeys",
+      "recovery_codes",
+      "sessions",
+      "refresh_tokens",
+      "auth_codes",
+      "credentials",
+      "client_secrets",
+      "invites",
+      "one_time_tokens",
+      "signing_keys",
+      "outbox",
+      "audit",
+      "throttle",
+      "services",
+      "clients",
+      "services_revision",
+    ];
+    const tables = async (stack: Stack) => (await stack.db.describe()).map((t) => t.name).sort();
+
+    test("creates every table in an empty database, then has nothing to do; it makes no signing key", async () => {
       const empty = await Stack.start({ start: false });
       try {
-        expectExit(await empty.cli(["migrate"]), 0, ["migration 0001_initial applied", "migration 0002_services applied", "migrations are up to date"]);
-        expect((await empty.db`SELECT version FROM schema_migrations ORDER BY version`).map((r: { version: string }) => r.version)).toEqual(["0001_initial", "0002_services"]);
-        expect(await empty.db`SELECT 1 FROM signing_keys`).toHaveLength(0);
-        expectExit(await empty.cli(["migrate"]), 0, ["migrations are up to date"]);
-        expect(await empty.db`SELECT 1 FROM audit`).toHaveLength(0);
+        expectExit(await empty.cli(["migrate"]), 0, [...TABLES.map((t) => `migrate: table ${t} created`), "the schema is up to date"]);
+        expect(await tables(empty)).toEqual([...TABLES].sort());
+        expect(await empty.rows(Query.table("signing_keys"))).toHaveLength(0);
+        expectExit(await empty.cli(["migrate"]), 0, ["the schema is up to date"]);
+        expect(await empty.rows(Query.table("audit"))).toHaveLength(0);
       } finally {
         await empty.stop();
       }
@@ -1025,8 +1056,8 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       const empty = await Stack.start({ start: false });
       try {
         expectExit(await empty.cli(["encryption", "status"]), 0, ["TOTP secrets: none", "signing keys: v1: 1", "AUTH_ENCRYPTION_KEY is v1"]);
-        expect(await empty.db`SELECT version FROM schema_migrations`).toHaveLength(2);
-        expect(await empty.db`SELECT 1 FROM audit`).toHaveLength(0);
+        expect(await tables(empty)).toEqual([...TABLES].sort());
+        expect(await empty.rows(Query.table("audit"))).toHaveLength(0);
       } finally {
         await empty.stop();
       }

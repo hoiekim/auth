@@ -9,9 +9,8 @@ FROM rust:1.97.0-slim-bookworm AS builder
 
 WORKDIR /app
 
-COPY Cargo.toml Cargo.lock build.rs ./
+COPY Cargo.toml Cargo.lock ./
 COPY src src
-COPY tests tests
 
 # --locked: the dependencies are exactly those of Cargo.lock.
 RUN cargo test --release --locked

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import net from "node:net";
+import { col, json, Query, Update } from "@hoie/database-client";
 import { API_CSP, checked, checkRawAnswers, checkResponse, enabled, rawRequest, rawStatus, SECURITY_HEADERS, Stack, waitFor } from "./harness";
 
 // The server as a process (docs/DESIGN.md §9.2, §9.3, §11): its health check,
@@ -152,8 +153,8 @@ describe.skipIf(!enabled)("the server process", () => {
       ["an x one character short", `{"kty":"OKP","crv":"Ed25519","x":"${"A".repeat(42)}"}`],
       ["an x outside base64url", `{"kty":"OKP","crv":"Ed25519","x":"${"A".repeat(42)}+"}`],
     ])("a signing key whose public half is %s holds the start, named, until it is fixed", async (_, broken) => {
-      const [key] = await stack.db`SELECT kid, public_jwk::text AS jwk FROM signing_keys ORDER BY sign_from LIMIT 1`;
-      await stack.db`UPDATE signing_keys SET public_jwk = ${broken}::text::jsonb WHERE kid = ${key.kid}`;
+      const key = (await stack.row(Query.table("signing_keys").orderBy(col("sign_from")).columns(["kid", "public_jwk"])))!;
+      await stack.db.update(Update.table("signing_keys").key([key.kid]).set("public_jwk", json(JSON.parse(broken))));
       const copy = await stack.spawn();
       try {
         const line = `start: signing key ${key.kid} has an unreadable public key, retrying`;
@@ -161,7 +162,7 @@ describe.skipIf(!enabled)("the server process", () => {
         expect(copy.logs.some((l) => l.startsWith("start: database not ready"))).toBe(false);
         expect((await checked(`${copy.url}/.well-known/jwks.json`)).status).toBe(503);
       } finally {
-        await stack.db`UPDATE signing_keys SET public_jwk = ${key.jwk}::text::jsonb WHERE kid = ${key.kid}`;
+        await stack.db.update(Update.table("signing_keys").key([key.kid]).set("public_jwk", json(key.public_jwk)));
       }
       // Fixed, a later attempt starts it.
       await waitFor(async () => (await checked(`${copy.url}/.well-known/jwks.json`)).status === 200, "the copy to start", 20_000);
@@ -400,8 +401,8 @@ describe.skipIf(!enabled)("the server process", () => {
 
     test("the start is logged", () => {
       expect(stack.logs).toContain(`listening on :${stack.port}`);
-      expect(stack.logs).toContain("migration 0001_initial applied");
-      expect(stack.logs).toContain("migration 0002_services applied");
+      expect(stack.logs).toContain("migrate: table users created");
+      expect(stack.logs).toContain("migrate: table services_revision created");
     });
   });
 
@@ -409,10 +410,11 @@ describe.skipIf(!enabled)("the server process", () => {
     test("is a 500 in the shared shape, logged by a name only", async () => {
       const copy = await Stack.start();
       try {
-        // The table a sign-in page's session lookup reads is gone.
+        // The index a session lookup reads by is gone: the database's
+        // answer names it, and the log must not.
         const browser = copy.browser();
         browser.cookies.set("__Host-auth", "a".repeat(43));
-        await copy.db.unsafe("ALTER TABLE sessions RENAME TO sessions_s3cret_pw");
+        await copy.db.dropIndex("sessions", "sessions_token_hash_key");
         const res = await browser.request("/v1/me");
         expect(res.status).toBe(500);
         expect(res.headers.get("Content-Type")).toBe("application/json");
@@ -422,8 +424,7 @@ describe.skipIf(!enabled)("the server process", () => {
         expect(lines).toHaveLength(2);
         expect(lines[0]).toMatch(/^GET v1\.me threw \w+$/);
         expect(lines[1]).toMatch(/^GET v1\.me 500 \d+ms$/);
-        expect(copy.server.logText()).not.toContain("s3cret_pw");
-        await copy.db.unsafe("ALTER TABLE sessions_s3cret_pw RENAME TO sessions");
+        expect(copy.server.logText()).not.toContain("sessions_token_hash_key");
       } finally {
         await copy.stop();
       }
@@ -451,9 +452,9 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     try {
       const second = await stack.spawn();
       await second.ready();
-      expect(second.logs.filter((l) => l.startsWith("migration "))).toEqual([]);
-      const versions: { version: string }[] = await stack.db`SELECT version FROM schema_migrations ORDER BY version`;
-      expect(versions.map((v) => v.version)).toEqual(["0001_initial", "0002_services"]);
+      expect(second.logs.filter((l) => l.startsWith("migrate: "))).toEqual([]);
+      expect(stack.logs.filter((l) => l.startsWith("migrate: table "))).toHaveLength(20);
+      expect(await stack.db.describe()).toHaveLength(20);
       // Both serve the same keys.
       const a = await (await checked(`${stack.url}/.well-known/jwks.json`)).json();
       const b = await (await checked(`${second.url}/.well-known/jwks.json`)).json();
@@ -463,22 +464,20 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     }
   });
 
-  test("a copy that finds the migration lock held says which backend holds it, and starts once it is free", async () => {
+  test("a copy that finds the migration lock held says so, and starts once it is free", async () => {
     const stack = await Stack.start();
-    const held = await stack.db.reserve();
+    const held = await stack.db.lock("auth.migrate");
     try {
-      await held`SELECT pg_advisory_lock(hashtext('auth.migrate'))`;
-      const [{ pid }] = await held`SELECT pg_backend_pid() AS pid`;
       const second = await stack.spawn();
-      await waitFor(() => second.logs.includes(`migrate: waiting for the migration lock, held by Postgres backend ${pid}`), "the copy to say it waits", 20_000);
+      await waitFor(() => second.logs.includes("migrate: waiting for the migration lock, held by another copy"), "the copy to say it waits", 20_000);
       const health = await checked(`${second.url}/healthz`);
       expect(health.status).toBe(503);
       expect(await health.json()).toEqual({ error: "temporarily_unavailable", error_description: "The database is unreachable." });
-      await held`SELECT pg_advisory_unlock(hashtext('auth.migrate'))`;
+      await held.unlock();
       await second.ready();
       expect(second.logs.filter((l) => l.startsWith("start: "))).toEqual([]);
     } finally {
-      held.release();
+      await held.unlock();
       await stack.stop();
     }
   });
@@ -504,7 +503,7 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     const stack = await Stack.start({ start: false });
     const db = await tarpit();
     try {
-      const copy = await stack.spawn({ env: { DATABASE_URL: `postgres://auth:s3cret-pw@127.0.0.1:${db.port}/auth` } });
+      const copy = await stack.spawn({ env: { DATABASE_URL: `database://auth:s3cret-pw@127.0.0.1:${db.port}` } });
       await waitFor(() => copy.logs.some((l) => l.startsWith("listening on :")), "the copy to listen", 20_000);
       const asked = Date.now();
       expect(await copy.stop()).toBe(0);
@@ -519,7 +518,7 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     const stack = await Stack.start({ start: false });
     const db = await tarpit();
     try {
-      const copy = await stack.spawn({ env: { DATABASE_URL: `postgres://auth:s3cret-pw@127.0.0.1:${db.port}/auth?connect_timeout=1` } });
+      const copy = await stack.spawn({ env: { DATABASE_URL: `database://auth:s3cret-pw@127.0.0.1:${db.port}?connect_timeout=1` } });
       await waitFor(() => copy.logs.filter((l) => /^start: database not ready \(\w+\), retrying$/.test(l)).length >= 2, "two attempts given up", 20_000);
       expect(copy.logText()).not.toContain("s3cret-pw");
       expect(await copy.stop()).toBe(0);
@@ -533,7 +532,7 @@ describe.skipIf(!enabled)("starting and stopping", () => {
     const stack = await Stack.start({ start: false });
     try {
       // A database nothing listens on: the port is free.
-      const copy = await stack.spawn({ env: { DATABASE_URL: "postgres://auth:s3cret-pw@127.0.0.1:9/auth" } });
+      const copy = await stack.spawn({ env: { DATABASE_URL: "database://auth:s3cret-pw@127.0.0.1:9" } });
       const res = checkResponse(
         await (async () => {
           for (let i = 0; i < 200; i++) {
