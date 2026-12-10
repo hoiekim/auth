@@ -16,7 +16,7 @@ use tokio::sync::Semaphore;
 
 use crate::config::MonitorEvents;
 use crate::crypto::new_id;
-use crate::util::{is_digits, utf16_len};
+use crate::util::{is_digits, utf16_len, utf16_prefix};
 
 const ERROR_ALERT_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_ERROR_ALERT_KEYS: usize = 256;
@@ -31,8 +31,13 @@ const DEFAULT_HOLD: Duration = Duration::from_secs(10);
 const MAX_HOLD: Duration = Duration::from_secs(300);
 /// The monitor's push problems are logged at most this often.
 const MONITOR_LOG_EVERY: Duration = Duration::from_secs(60);
-/// The longest title a monitor shows whole, in UTF-16 units.
+/// What a monitor keeps of an event, in UTF-16 units: a longer title, detail,
+/// key or text field it cuts to this, so an event is cut here the same way and
+/// its body stays well within the monitor's 64 KiB.
 const TITLE_SHOWN: usize = 200;
+const DETAIL_KEPT: usize = 4_000;
+const KEY_KEPT: usize = 200;
+const FIELD_KEPT: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Severity {
@@ -122,23 +127,40 @@ impl Alert {
         &self.title
     }
 
-    /// The event a monitor is pushed. A title too long for a monitor to show
-    /// whole goes whole in `detail` too, so a list of redirect URIs is never
-    /// cut short.
+    /// The event a monitor is pushed, cut to what a monitor keeps. A title
+    /// too long for a monitor to show whole goes in `detail` too, which keeps
+    /// far more of it (a list of redirect URIs, say); the webhook gets the
+    /// whole text.
     fn event(&self, id: &str) -> Value {
-        let mut event = json!({ "id": id, "kind": self.kind, "severity": self.severity.as_str(), "title": self.title });
+        let mut event = json!({ "id": id, "kind": self.kind, "severity": self.severity.as_str(), "title": cut(&self.title, TITLE_SHOWN) });
         if utf16_len(&self.title) > TITLE_SHOWN {
-            event["detail"] = json!(self.title);
+            event["detail"] = json!(cut(&self.title, DETAIL_KEPT));
         }
         if let Some(key) = &self.key {
-            event["key"] = json!(key);
+            event["key"] = json!(cut(key, KEY_KEPT));
         }
         if !self.fields.is_empty() {
-            event["fields"] = Value::Object(self.fields.clone());
+            let fields = self.fields.iter().map(|(name, value)| {
+                let value = match value {
+                    Value::String(text) => json!(cut(text, FIELD_KEPT)),
+                    other => other.clone(),
+                };
+                (name.clone(), value)
+            });
+            event["fields"] = Value::Object(fields.collect());
         }
         event["notify"] = json!(self.notify);
         event
     }
+}
+
+/// `text` whole when it is at most `max` UTF-16 units, else its first
+/// `max - 1` and an ellipsis, as a monitor cuts it.
+fn cut(text: &str, max: usize) -> String {
+    if utf16_len(text) <= max {
+        return text.to_string();
+    }
+    format!("{}…", utf16_prefix(text, max - 1))
 }
 
 /// How one push went, after its retry.
@@ -448,12 +470,38 @@ mod tests {
     }
 
     #[test]
-    fn a_title_a_monitor_would_cut_goes_whole_in_detail_too() {
+    fn a_title_a_monitor_would_cut_goes_in_detail_too() {
         // 200 UTF-16 units, 400 bytes: shown whole.
         let shown = "\u{1F600}".repeat(100);
-        assert_eq!(Alert::new("k", Severity::Warning, shown.clone()).event("alr_1").get("detail"), None);
-        let cut = format!("{shown}a");
-        assert_eq!(Alert::new("k", Severity::Warning, cut.clone()).event("alr_1")["detail"], json!(cut));
+        let event = Alert::new("k", Severity::Warning, shown.clone()).event("alr_1");
+        assert_eq!((&event["title"], event.get("detail")), (&json!(shown), None));
+        // One unit more: the title is cut as a monitor cuts it, and the detail has it whole.
+        let long = format!("{shown}a");
+        let event = Alert::new("k", Severity::Warning, long.clone()).event("alr_1");
+        assert_eq!(event["title"], json!(format!("{}…", "\u{1F600}".repeat(99))));
+        assert_eq!(event["detail"], json!(long));
+    }
+
+    #[test]
+    fn an_event_stays_within_a_monitors_64_kib_whatever_the_alert_holds() {
+        // A valid registration of 4 clients with 9 redirect URIs of 950 bytes each.
+        let uri = format!("https://app.example.com/{}", "u".repeat(926));
+        let uris = vec![uri; 36].join(", ");
+        let alert = Alert::admin_action("alice", "service.registered", Some(&"s".repeat(600)), &format!("registered wiki with redirect URIs {uris}"))
+            .key(format!("admin:service.registered:{uris}"))
+            .field("uris", uris.clone());
+        let event = alert.event("alr_1");
+        assert!(event.to_string().len() < 16 * 1024, "{}", event.to_string().len());
+        let units = |field: &Value| utf16_len(field.as_str().unwrap());
+        assert_eq!((units(&event["title"]), units(&event["detail"]), units(&event["key"])), (TITLE_SHOWN, DETAIL_KEPT, KEY_KEPT));
+        assert!(event["detail"].as_str().unwrap().starts_with("alice registered wiki with redirect URIs https://app.example.com/uuu"));
+        assert!(event["detail"].as_str().unwrap().ends_with('…'));
+        assert_eq!((units(&event["fields"]["uris"]), units(&event["fields"]["target"])), (FIELD_KEPT, FIELD_KEPT));
+        // Even text that JSON escapes to six bytes a unit stays well within it.
+        let escaped = Alert::new("k", Severity::Error, "\u{1}".repeat(70_000)).key("\u{1}".repeat(70_000)).field("f", "\u{1}".repeat(70_000));
+        assert!(escaped.event("alr_1").to_string().len() < 40 * 1024);
+        // A number is sent as it is.
+        assert_eq!(Alert::new("k", Severity::Info, "t".into()).field("count", 3).event("alr_1")["fields"]["count"], json!(3));
     }
 
     #[test]
@@ -548,6 +596,46 @@ mod tests {
             }
         });
         (url, requests)
+    }
+
+    /// A local stand-in for a monitor that takes each request and never answers.
+    async fn hanging() -> (String, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counted = accepted.clone();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::SeqCst);
+                held.push(socket);
+            }
+        });
+        (url, accepted)
+    }
+
+    #[tokio::test]
+    async fn past_16_pushes_waiting_on_the_monitor_an_alert_goes_to_the_webhook_at_once() {
+        let (monitor, accepted) = hanging().await;
+        let (webhook, posts) = stand_in(OK).await;
+        let alerts = Arc::new(Alerts::new(Some(MonitorEvents { url: monitor, token: "t0ken".into() }), Some(webhook), reqwest::Client::new()));
+        for i in 0..MAX_PUSHES_IN_FLIGHT {
+            let alerts = alerts.clone();
+            tokio::spawn(async move { alerts.send(Alert::new("k", Severity::Error, format!("waiting {i}")), |_| {}).await });
+        }
+        let waited = Instant::now();
+        while accepted.load(Ordering::SeqCst) < MAX_PUSHES_IN_FLIGHT {
+            assert!(waited.elapsed() < Duration::from_secs(4), "only {} pushes reached the monitor", accepted.load(Ordering::SeqCst));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let logged = lines.clone();
+        let started = Instant::now();
+        alerts.send(Alert::new("k", Severity::Error, "one too many".into()), move |line| lock(&logged).push(line.to_string())).await;
+        assert!(started.elapsed() < PUSH_RETRY_DELAY, "{:?}", started.elapsed());
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert_eq!(accepted.load(Ordering::SeqCst), MAX_PUSHES_IN_FLIGHT);
+        assert_eq!(*lock(&lines), ["monitor push failed: 16 pushes already in flight"]);
     }
 
     #[tokio::test]

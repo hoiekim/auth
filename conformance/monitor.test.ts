@@ -267,7 +267,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
     });
   });
 
-  test("a held copy taking effect: a warning naming the service, its redirect URIs whole in detail", async () => {
+  test("a held copy taking effect: a warning naming the service, its title cut as a monitor cuts it and whole in detail", async () => {
     const notes = defaultServices(() => "").services.find((s) => s.name === "notes")!;
     const uris = ["https://notes.example.com/auth/callback", "https://notes.example.com/new"];
     const held = { ...notes, clients: [{ ...notes.clients[0]!, redirect_uris: uris, post_logout_redirect_uris: ["https://notes.example.com/"] }] };
@@ -276,16 +276,17 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
       const file = { services: defaultServices((s) => stack.http.eventsUrl(s)).services.filter((s) => s.name !== "notes") };
       const copy = await stack.spawn({ services: file, env: monitored() });
       await copy.ready();
-      // Over the 200 UTF-16 units a monitor shows of a title.
+      // Over the 200 UTF-16 units a monitor shows of a title, and within the 4,000 it keeps of a detail.
       const title = `the held copy of the service notes took effect, the services file no longer declaring it; redirect URIs: ${[...uris, "https://notes.example.com/"].join(", ")}`;
       expect(title.length).toBeGreaterThan(200);
-      const push = await waitFor(() => stack.http.pushesOf(title)[0], "the push");
+      const shown = `${title.slice(0, 199)}…`;
+      const push = await waitFor(() => stack.http.pushesOf(shown)[0], "the push");
       await copy.stop();
       expect(JSON.parse(push.body)).toEqual({
         id: expect.stringMatching(ALERT_ID),
         kind: "service.held_copy_in_effect",
         severity: "warning",
-        title,
+        title: shown,
         detail: title,
         key: "service.held_copy_in_effect:notes",
         fields: { service: "notes" },
