@@ -545,10 +545,24 @@ mod database_tests {
         with_database("waiting", |client, other| async move {
             let held = other.lock(MIGRATE_LOCK).await.unwrap();
             let lines = Mutex::new(Vec::new());
-            let waited = tokio::time::timeout(Duration::from_millis(1500), migrate(&client, |l| lines.lock().unwrap().push(l.to_string()))).await;
-            assert!(waited.is_err(), "migrate went on while the lock was held");
+            let mut migrating = Box::pin(migrate(&client, |l| lines.lock().unwrap().push(l.to_string())));
+            // It says it waits after its first try, which comes after its first connection: a slow one can take seconds.
+            let said = async {
+                while lines.lock().unwrap().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            tokio::select! {
+                done = &mut migrating => panic!("migrate went on while the lock was held: {done:?}"),
+                () = said => {}
+                () = tokio::time::sleep(Duration::from_secs(30)) => panic!("migrate didn't say it was waiting within 30 s"),
+            }
+            // Through its next try it keeps waiting, and doesn't say so again.
+            let waited = tokio::time::timeout(LOCK_POLL + Duration::from_millis(500), &mut migrating).await;
+            assert!(waited.is_err(), "migrate went on while the lock was held: {waited:?}");
             assert_eq!(*lines.lock().unwrap(), ["migrate: waiting for the migration lock, held by another copy"]);
             assert_eq!(table_count(&client).await, 0);
+            drop(migrating);
             held.unlock().await.unwrap();
             // The copy stopped waiting: nothing of it holds or takes the lock.
             assert!(lock_is_free(&other).await, "a copy that stopped waiting took the lock after all");
