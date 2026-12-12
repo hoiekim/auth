@@ -88,6 +88,18 @@ certificate the database presents, a `.env` file (the server reads none), the
 CLI's name in runbooks (`auth cli`, below), and the user the image runs as,
 `nobody` (65534), which must be able to read a mounted services file.
 
+**A monitor that reads `threshold`.** Each alert is pushed to
+`MONITOR_EVENTS_URL` with `threshold` `>0` and no `notify`, so the monitor
+there must read an event's `threshold`. One that still reads `notify` takes
+each event with a `2xx` and alarms only on errors: admin actions and warnings
+stop reaching the operator, and nothing is logged here or posted to
+`ALERT_WEBHOOK_URL`, since the monitor took them. One that reads `threshold`
+answers an event with `notify` with a `400`, so an image from before alerts
+carried `threshold` sends each alert to `ALERT_WEBHOOK_URL` instead, or loses
+it when that is unset. A deployment with a monitor updates the monitor first,
+with `ALERT_WEBHOOK_URL` set until this image is live; the same holds for a
+rollback past it.
+
 **Rolling back.** Following releases, revert the change here, which
 releases and deploys the code before it, or pin the previous digest until a
 fix lands. Pinned, move the pin back. The schema only grows, so the
@@ -96,7 +108,10 @@ image on hoie-database; an image before that runs on Postgres (§3,
 "Moving from Postgres"). An image from
 before services could be registered on the admin page reads only the
 services file: before rolling back to one, declare the registered services
-in the file, or their apps stop signing people in.
+in the file, or their apps stop signing people in. An image from before
+alerts carried `threshold` gets a `400` for each alert from a monitor that
+reads it, so its alerts go to `ALERT_WEBHOOK_URL`, or are lost without one
+(above).
 
 CD's repository secrets: `DOCKER_HUB_USERNAME`, and `DOCKER_HUB_ACCESS_TOKEN`,
 a Docker Hub access token that can push to the `auth` repository; and, to
@@ -122,7 +137,7 @@ bearer token.
 | `AUDIT_RETENTION_DAYS` | no | `365` | Days of audit log kept; lower it under a shorter retention rule |
 | `ALLOW_ACCOUNT_DELETION` | no | `false` | `true` lets people delete their own accounts (U14), for example where a store requires it |
 | `ALERT_WEBHOOK_URL` | no | — | An http(s) URL that receives `{"text": "…"}` on every change an `auth:admin` makes through the administration endpoints (`docs/DESIGN.md` §7.5), which the admin page calls; every change to who administers auth; every change the break-glass CLI makes to users, access, secrets, encryption or imported data; a held copy of a service taking effect; a reused refresh token; every event given up (after 24 hours, or at its next attempt once its service has no `events_url`); and server errors (unhandled 500s/panics, background job failures, failed emails, and a full mail queue, rate-limited to once per error key per minute). With a monitor set below, it gets only what the monitor can't take. |
-| `MONITOR_EVENTS_URL` | no | — | A monitor's events endpoint, an http(s) URL without credentials, that takes each of those alerts first, as a JSON event (`docs/DESIGN.md` §11). With it or `MONITOR_EVENTS_TOKEN` unset, alerts go to `ALERT_WEBHOOK_URL` alone. A push the monitor doesn't take (no answer, a timeout or a `5xx`, each tried once more a second later, or any other answer but a `2xx`) goes to `ALERT_WEBHOOK_URL` instead, as it would without a monitor, and the reason is logged at most once a minute. That includes the `503` a monitor answers when this deployment is over its rate or storage limits: its retry comes a second later, not after its `Retry-After`. A `429` holds pushes back for its `Retry-After` (at most 5 minutes), and the alerts meanwhile go to `ALERT_WEBHOOK_URL`; a monitor answers one only to a push with no event at threshold `>0`, and every alert auth raises is pushed at `>0`, so that the monitor alarms on each one. |
+| `MONITOR_EVENTS_URL` | no | — | A monitor's events endpoint, an http(s) URL without credentials, that takes each of those alerts first, as a JSON event (`docs/DESIGN.md` §11); the monitor must read an event's `threshold` (§2). With it or `MONITOR_EVENTS_TOKEN` unset, alerts go to `ALERT_WEBHOOK_URL` alone. A push the monitor doesn't take (no answer, a timeout or a `5xx`, each tried once more a second later, or any other answer but a `2xx`) goes to `ALERT_WEBHOOK_URL` instead, as it would without a monitor, and the reason is logged at most once a minute. That includes the `503` a monitor answers when this deployment is over its rate or storage limits: its retry comes a second later, not after its `Retry-After`. A `429` holds pushes back for its `Retry-After` (at most 5 minutes), and the alerts meanwhile go to `ALERT_WEBHOOK_URL`; a monitor answers one only to a push with no event at threshold `>0`, and every alert auth raises is pushed at `>0`, so that the monitor alarms on each one. |
 | `MONITOR_EVENTS_TOKEN` | with `MONITOR_EVENTS_URL` | — | The bearer token the monitor knows this deployment by, printable ASCII without spaces. It is minted on the monitor's side (for example `openssl rand -hex 32`) and registered there as this deployment's source. |
 | `BREACHED_PASSWORDS_URL` | no | `https://api.pwnedpasswords.com/range` | The range API the breached-password check asks (`docs/DESIGN.md` §9.1), as `<URL>/<five hex characters of the SHA-1>`: an http(s) URL without credentials, a query or a fragment. A deployment sets it to its own mirror of the public API. |
 
