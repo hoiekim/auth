@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { col, days, Delete, type Expr, hours, Insert, minutes, now, Query, scalar, seconds, Update } from "@hoie/database-client";
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, verify as verifySignature } from "node:crypto";
 import {
   b64u,
@@ -71,12 +72,16 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
   });
 
   const outboxRow = async (id: string) => {
-    const [row] = await stack.db`
-      SELECT id::text AS id, service, token, attempts, delivered_at, failed_at,
-             extract(epoch FROM next_attempt_at - now())::float8 AS wait
-      FROM outbox WHERE id = ${id}`;
-    return row as { id: string; service: string; token: string; attempts: number; delivered_at: Date | null; failed_at: Date | null; wait: number };
+    const row = await stack.row(
+      Query.table("outbox")
+        .key([Number(id)])
+        .columns(["id", "service", "token", "attempts", "delivered_at", "failed_at"])
+        .select("wait", col("next_attempt_at").sub(now())),
+    );
+    return (row && { ...row, id: String(row.id), wait: row.wait / 1e6 }) as { id: string; service: string; token: string; attempts: number; delivered_at: Date | null; failed_at: Date | null; wait: number };
   };
+  // An outbox row for wiki that the test writes itself; its id, as stack.outbox() gives ids.
+  const queue = async (token: string) => String((await stack.db.insert(Insert.into("outbox").set("service", "wiki").set("token", token).returning(["id"]))).one().get("id"));
   const rowsAbout = async (sub: string) => (await stack.outbox()).filter((e) => e.payload.sub === sub);
 
   // The whole of one delivered event: its request, its token, its claims.
@@ -97,7 +102,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
     expect(claims.events).toEqual({ [type]: payload });
     // The outbox row is marked delivered.
     await waitFor(async () => {
-      const [row] = await stack.db`SELECT delivered_at, failed_at FROM outbox WHERE token = ${e.token}`;
+      const row = await stack.row(Query.table("outbox").filter(col("token").eq(e.token)).columns(["delivered_at", "failed_at"]));
       return row?.delivered_at !== null && row?.delivered_at !== undefined && row.failed_at === null;
     }, "the row to be marked delivered");
     return e;
@@ -197,7 +202,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
         const row = await outboxRow(id);
         return row.attempts === attempts && row.wait < 59 ? row : null;
       }, `attempt ${attempts}`, 8000);
-    const due = (id: string) => stack.db`UPDATE outbox SET next_attempt_at = now() WHERE id = ${id}`;
+    const due = (id: string) => stack.db.update(Update.table("outbox").key([Number(id)]).set("next_attempt_at", now()));
 
     test("a non-2xx leaves the row, backing off 5 s, doubling, to at most an hour; once due again it is redelivered with the same jti", async () => {
       const { user, id } = await failingRow();
@@ -218,7 +223,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
         [10, 3600],
         [40, 3600],
       ] as const) {
-        await stack.db`UPDATE outbox SET attempts = ${from}, next_attempt_at = now() WHERE id = ${id}`;
+        await stack.db.update(Update.table("outbox").key([Number(id)]).set("attempts", from).set("next_attempt_at", now()));
         const row = await waitFor(async () => {
           const r = await outboxRow(id);
           return r.attempts === from + 1 && Math.abs(r.wait - 60) > 1 ? r : null;
@@ -259,15 +264,15 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
       failing.add(token);
       stack.http.arranged.add(token);
       const alerts = stack.alerts.filter((a) => a === "auth: gave up delivering an event to wiki after 1 attempts").length;
-      const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${token}) RETURNING id::text AS id`;
+      const id = await queue(token);
       const done = await waitFor(async () => {
-        const r = await outboxRow(row.id);
+        const r = await outboxRow(id);
         return r.failed_at !== null ? r : null;
       }, "the row to be given up", 8000);
       expect(done.attempts).toBe(1);
       expect(done.delivered_at).toBeNull();
       expect(stack.http.eventsFor("wiki").filter((e) => e.token === token)).toHaveLength(1);
-      await waitFor(() => stack.logs.includes(`event ${row.id} for wiki given up after 1 attempts`), "the log line");
+      await waitFor(() => stack.logs.includes(`event ${id} for wiki given up after 1 attempts`), "the log line");
       await waitFor(() => stack.alerts.filter((a) => a === "auth: gave up delivering an event to wiki after 1 attempts").length > alerts, "the alert");
     });
 
@@ -276,8 +281,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
       const token = unsignedSet({ iss: stack.issuer, aud: "wiki", iat, jti: "evt_x", events: { "user.disabled": { sub: newId("usr") } } });
       failing.add(token);
       stack.http.arranged.add(token);
-      const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${token}) RETURNING id::text AS id`;
-      const r = await attempted(row.id, 1);
+      const r = await attempted(await queue(token), 1);
       expect(r.failed_at).toBeNull();
       expect(r.wait).toBeGreaterThan(2);
     });
@@ -290,15 +294,15 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
       const value = make();
       failing.add(value);
       stack.http.arranged.add(value);
-      const [row] = await stack.db`INSERT INTO outbox (service, token) VALUES ('wiki', ${value}) RETURNING id::text AS id`;
+      const id = await queue(value);
       const done = await waitFor(async () => {
-        const r = await outboxRow(row.id);
+        const r = await outboxRow(id);
         return r.failed_at !== null ? r : null;
       }, "the row to be given up", 8000);
       expect(done.attempts).toBe(1);
-      await waitFor(() => stack.logs.includes(`event ${row.id} for wiki given up after 1 attempts`), "the log line");
+      await waitFor(() => stack.logs.includes(`event ${id} for wiki given up after 1 attempts`), "the log line");
       // stack.outbox() reads every row as a SET.
-      await stack.db`DELETE FROM outbox WHERE id = ${row.id}`;
+      await stack.db.delete(Delete.from("outbox").key([Number(id)]));
     });
   });
 });
@@ -324,8 +328,13 @@ describe.skipIf(!enabled)("events to a registered service", () => {
       const [queued] = await stack.outbox("notes");
       expect(queued!.type).toBe("access.changed");
       const row = async () => {
-        const [r] = await stack.db`SELECT attempts, failed_at, delivered_at, extract(epoch FROM next_attempt_at - now())::float8 AS wait FROM outbox WHERE id = ${queued!.id}`;
-        return r as { attempts: number; failed_at: Date | null; delivered_at: Date | null; wait: number };
+        const r = await stack.row(
+          Query.table("outbox")
+            .key([Number(queued!.id)])
+            .columns(["attempts", "failed_at", "delivered_at"])
+            .select("wait", col("next_attempt_at").sub(now())),
+        );
+        return (r && { ...r, wait: r.wait / 1e6 }) as { attempts: number; failed_at: Date | null; delivered_at: Date | null; wait: number };
       };
       const first = await waitFor(async () => {
         const r = await row();
@@ -337,7 +346,7 @@ describe.skipIf(!enabled)("events to a registered service", () => {
 
       const { events_url: _, ...without } = notes;
       expect((await admin.browser.api("PUT", "/v1/services/notes", without)).status).toBe(200);
-      await stack.db`UPDATE outbox SET next_attempt_at = now() WHERE id = ${queued!.id}`;
+      await stack.db.update(Update.table("outbox").key([Number(queued!.id)]).set("next_attempt_at", now()));
       const given = await waitFor(async () => {
         const r = await row();
         return r.failed_at !== null ? r : null;
@@ -364,80 +373,126 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
   beforeAll(async () => {
     stack = await Stack.start();
     user = await stack.user({ username: "alice" });
-    const sql = stack.db;
-    const session = (id: string, expires: string, ends: string) => sql`
-      INSERT INTO sessions (id, user_id, token_hash, auth_time, amr, expires_at, ends_at)
-      VALUES (${id}, ${user.id}, ${sha256(id)}, now(), '{pwd}', now() + ${expires}::interval, now() + ${ends}::interval)`;
+    // A time this far from now: negative is in the past.
+    const at = (from: Expr) => now().add(from);
+    const session = (id: string, expires: Expr, ends: Expr) =>
+      stack.db.insert(
+        Insert.into("sessions")
+          .set("id", id)
+          .set("user_id", user.id)
+          .set("token_hash", sha256(id))
+          .set("auth_time", now())
+          .set("amr", ["pwd"])
+          .set("expires_at", at(expires))
+          .set("ends_at", at(ends)),
+      );
     live = newId("ses");
-    await session(live, "1 day", "10 days");
-    await session("ses_idle_gone", "-1 minute", "10 days");
-    await session("ses_idle_kept", "5 minutes", "10 days");
-    await session("ses_end_gone", "1 day", "-1 minute");
-    await session("ses_end_kept", "1 day", "5 minutes");
+    await session(live, days(1), days(10));
+    await session("ses_idle_gone", minutes(-1), days(10));
+    await session("ses_idle_kept", minutes(5), days(10));
+    await session("ses_end_gone", days(1), minutes(-1));
+    await session("ses_end_kept", days(1), minutes(5));
 
-    const code = (name: string, expires: string) => sql`
-      INSERT INTO auth_codes (code_hash, client_id, session_id, redirect_uri, code_challenge, expires_at)
-      VALUES (${sha256(name)}, 'wiki', ${live}, 'https://wiki.example.com/auth/callback', 'x', now() + ${expires}::interval)`;
-    await code("code_gone", "-61 minutes");
-    await code("code_kept", "-55 minutes");
+    const code = (name: string, expires: Expr) =>
+      stack.db.insert(
+        Insert.into("auth_codes")
+          .set("code_hash", sha256(name))
+          .set("client_id", "wiki")
+          .set("session_id", live)
+          .set("redirect_uri", "https://wiki.example.com/auth/callback")
+          .set("code_challenge", "x")
+          .set("expires_at", at(expires)),
+      );
+    await code("code_gone", minutes(-61));
+    await code("code_kept", minutes(-55));
 
-    const ott = (name: string, expires: string) => sql`
-      INSERT INTO one_time_tokens (token_hash, purpose, user_id, email, expires_at)
-      VALUES (${sha256(name)}, 'reset', ${user.id}, ${user.email}, now() + ${expires}::interval)`;
-    await ott("ott_gone", "-1 day -1 minute");
-    await ott("ott_kept", "-23 hours");
+    const ott = (name: string, expires: Expr) =>
+      stack.db.insert(Insert.into("one_time_tokens").set("token_hash", sha256(name)).set("purpose", "reset").set("user_id", user.id).set("email", user.email).set("expires_at", at(expires)));
+    await ott("ott_gone", days(-1).add(minutes(-1)));
+    await ott("ott_kept", hours(-23));
 
-    const refresh = (name: string, expires: string, revoked: string | null) => sql`
-      INSERT INTO refresh_tokens (token_hash, family_id, user_id, client_id, expires_at, revoked_at)
-      VALUES (${sha256(name)}, ${name}, ${user.id}, 'tasks-ios', now() + ${expires}::interval, now() + ${revoked}::interval)`;
-    await refresh("rt_expired_gone", "-1 minute", null);
-    await refresh("rt_expiring_kept", "5 minutes", null);
-    await refresh("rt_revoked_gone", "10 days", "-1 day -1 minute");
-    await refresh("rt_revoked_kept", "10 days", "-23 hours");
+    const refresh = (name: string, expires: Expr, revoked: Expr | null) =>
+      stack.db.insert(
+        Insert.into("refresh_tokens")
+          .set("token_hash", sha256(name))
+          .set("family_id", name)
+          .set("user_id", user.id)
+          .set("client_id", "tasks-ios")
+          .set("expires_at", at(expires))
+          .set("revoked_at", revoked === null ? null : at(revoked)),
+      );
+    await refresh("rt_expired_gone", minutes(-1), null);
+    await refresh("rt_expiring_kept", minutes(5), null);
+    await refresh("rt_revoked_gone", days(10), days(-1).add(minutes(-1)));
+    await refresh("rt_revoked_kept", days(10), hours(-23));
 
-    const invite = (id: string, expires: string, accepted: boolean) => sql`
-      INSERT INTO invites (id, email, service, role, token_hash, invited_by, expires_at, accepted_by, accepted_at)
-      VALUES (${id}, 'someone@example.com', 'wiki', 'member', ${sha256(id)}, 'host-cli', now() + ${expires}::interval,
-              ${accepted ? user.id : null}, now() + ${accepted ? "-40 days" : null}::interval)`;
-    await invite("inv_gone", "-30 days -1 minute", false);
-    await invite("inv_kept", "-29 days", false);
-    await invite("inv_accepted_kept", "-60 days", true);
+    const invite = (id: string, expires: Expr, accepted: boolean) =>
+      stack.db.insert(
+        Insert.into("invites")
+          .set("id", id)
+          .set("email", "someone@example.com")
+          .set("service", "wiki")
+          .set("role", "member")
+          .set("token_hash", sha256(id))
+          .set("invited_by", "host-cli")
+          .set("expires_at", at(expires))
+          .set("accepted_by", accepted ? user.id : null)
+          .set("accepted_at", accepted ? at(days(-40)) : null),
+      );
+    await invite("inv_gone", days(-30).add(minutes(-1)), false);
+    await invite("inv_kept", days(-29), false);
+    await invite("inv_accepted_kept", days(-60), true);
 
-    await sql`INSERT INTO throttle (key, window_start, hits) VALUES
-      ('hk:gone', now() - interval '1 day 1 minute', 1), ('hk:kept', now() - interval '23 hours', 1)`;
+    await stack.db.insert(
+      Insert.into("throttle")
+        .columns(["key", "window_start", "hits"])
+        .values(["hk:gone", now().sub(days(1).add(minutes(1))), 1])
+        .values(["hk:kept", now().sub(hours(23)), 1]),
+    );
 
-    const outbox = (name: string, delivered: string | null, failed: string | null) => sql`
-      INSERT INTO outbox (service, token, attempts, delivered_at, failed_at)
-      VALUES ('wiki', ${token({ jti: name })}, 1, now() + ${delivered}::interval, now() + ${failed}::interval)`;
-    await outbox("ob_delivered_gone", "-7 days -1 minute", null);
-    await outbox("ob_delivered_kept", "-6 days", null);
-    await outbox("ob_failed_gone", null, "-7 days -1 minute");
-    await outbox("ob_failed_kept", null, "-6 days");
+    const outbox = (name: string, delivered: Expr | null, failed: Expr | null) =>
+      stack.db.insert(
+        Insert.into("outbox")
+          .set("service", "wiki")
+          .set("token", token({ jti: name }))
+          .set("attempts", 1)
+          .set("delivered_at", delivered === null ? null : at(delivered))
+          .set("failed_at", failed === null ? null : at(failed)),
+      );
+    await outbox("ob_delivered_gone", days(-7).add(minutes(-1)), null);
+    await outbox("ob_delivered_kept", days(-6), null);
+    await outbox("ob_failed_gone", null, days(-7).add(minutes(-1)));
+    await outbox("ob_failed_kept", null, days(-6));
 
-    await sql`INSERT INTO audit (action, at) VALUES ('hk.gone', now() - interval '30 days 1 minute'), ('hk.kept', now() - interval '29 days')`;
+    await stack.db.insert(
+      Insert.into("audit")
+        .columns(["action", "at"])
+        .values(["hk.gone", now().sub(days(30).add(minutes(1)))])
+        .values(["hk.kept", now().sub(days(29))]),
+    );
 
     const copy = await stack.spawn({ env: { AUDIT_RETENTION_DAYS: "30" } });
     await copy.ready();
-    await waitFor(async () => (await sql`SELECT 1 FROM audit WHERE action = 'hk.gone'`).length === 0, "housekeeping to run", 10_000);
+    await waitFor(async () => (await stack.row(Query.table("audit").filter(col("action").eq("hk.gone")))) === undefined, "housekeeping to run", 10_000);
   });
   afterAll(async () => {
     await stack.stop();
   });
 
-  const present = async (query: Promise<unknown[]>) => (await query).length > 0;
+  const present = async (query: Query) => (await stack.row(query)) !== undefined;
 
   test.each([
     ["auth_codes, an hour past expiry", "code_gone", false],
     ["auth_codes, inside the hour", "code_kept", true],
   ])("%s", async (_, name, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM auth_codes WHERE code_hash = ${sha256(name)}`)).toBe(kept);
+    expect(await present(Query.table("auth_codes").key([sha256(name)]))).toBe(kept);
   });
 
   test.each([
     ["one_time_tokens, a day past expiry", "ott_gone", false],
     ["one_time_tokens, inside the day", "ott_kept", true],
   ])("%s", async (_, name, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM one_time_tokens WHERE token_hash = ${sha256(name)}`)).toBe(kept);
+    expect(await present(Query.table("one_time_tokens").key([sha256(name)]))).toBe(kept);
   });
 
   test.each([
@@ -446,7 +501,7 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
     ["sessions, past the absolute end", "ses_end_gone", false],
     ["sessions, before the absolute end", "ses_end_kept", true],
   ])("%s", async (_, id, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM sessions WHERE id = ${id}`)).toBe(kept);
+    expect(await present(Query.table("sessions").key([id]))).toBe(kept);
   });
 
   test.each([
@@ -455,7 +510,7 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
     ["refresh_tokens, revoked over a day ago", "rt_revoked_gone", false],
     ["refresh_tokens, revoked inside the day", "rt_revoked_kept", true],
   ])("%s", async (_, name, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM refresh_tokens WHERE token_hash = ${sha256(name)}`)).toBe(kept);
+    expect(await present(Query.table("refresh_tokens").key([sha256(name)]))).toBe(kept);
   });
 
   test.each([
@@ -463,14 +518,14 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
     ["invites, unaccepted inside the 30 days", "inv_kept", true],
     ["invites, accepted, however old", "inv_accepted_kept", true],
   ])("%s", async (_, id, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM invites WHERE id = ${id}`)).toBe(kept);
+    expect(await present(Query.table("invites").key([id]))).toBe(kept);
   });
 
   test.each([
     ["throttle, a window over a day old", "hk:gone", false],
     ["throttle, a window inside the day", "hk:kept", true],
   ])("%s", async (_, key, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM throttle WHERE key = ${key}`)).toBe(kept);
+    expect(await present(Query.table("throttle").key([key]))).toBe(kept);
   });
 
   test.each([
@@ -487,11 +542,11 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
     ["audit, past AUDIT_RETENTION_DAYS", "hk.gone", false],
     ["audit, inside AUDIT_RETENTION_DAYS", "hk.kept", true],
   ])("%s", async (_, action, kept) => {
-    expect(await present(stack.db`SELECT 1 FROM audit WHERE action = ${action}`)).toBe(kept);
+    expect(await present(Query.table("audit").filter(col("action").eq(action)))).toBe(kept);
   });
 
   test("the live session and what hangs off it stay", async () => {
-    expect(await present(stack.db`SELECT 1 FROM sessions WHERE id = ${live}`)).toBe(true);
+    expect(await present(Query.table("sessions").key([live]))).toBe(true);
   });
 });
 
@@ -510,7 +565,12 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
 
   type KeyRow = { kid: string; public_jwk: Record<string, string>; private_key_enc: Uint8Array; publish_at: Date; sign_from: Date; retire_at: Date | null; pending: boolean };
   const keys = async (): Promise<KeyRow[]> =>
-    (await stack.db`SELECT kid, public_jwk, private_key_enc, publish_at, sign_from, retire_at, sign_from > now() AS pending FROM signing_keys ORDER BY sign_from`) as KeyRow[];
+    (await stack.rows(
+      Query.table("signing_keys")
+        .orderBy(col("sign_from"))
+        .columns(["kid", "public_jwk", "private_key_enc", "publish_at", "sign_from", "retire_at"])
+        .select("pending", col("sign_from").gt(now())),
+    )) as KeyRow[];
 
   // A newly started copy: the kids it publishes, and the kid it signs with
   // (read from an event it signs for a grant made through it).
@@ -523,8 +583,8 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
     const browser = browserOn(stack, copy, admin.browser);
     const res = await browser.api("PUT", `/v1/users/${target.id}/access/wiki`, { role });
     expect(res.status).toBe(200);
-    const [row] = await stack.db`SELECT token FROM outbox ORDER BY id DESC LIMIT 1`;
-    const jwt = decodeJwt(row.token);
+    const row = await stack.row(Query.table("outbox").reverse().limit(1).columns(["token"]));
+    const jwt = decodeJwt(row!.token);
     expect(jwt.claims.events).toEqual({ "access.changed": { sub: target.id, role } });
     const jwk = published.find((k) => k.kid === jwt.header.kid);
     expect(jwk).toBeDefined();
@@ -558,7 +618,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
   test("rotation: a successor published a day early, signing from its sign_from; the old key retired a day later, then deleted", async () => {
     const [first] = await keys();
     // 89 days on, the next start publishes a successor that doesn't sign yet.
-    await stack.db`UPDATE signing_keys SET publish_at = now() - interval '89 days 1 hour', sign_from = now() - interval '89 days 1 hour'`;
+    await stack.db.update(Update.table("signing_keys").set("publish_at", now().sub(days(89).add(hours(1)))).set("sign_from", now().sub(days(89).add(hours(1)))));
     const a = await fresh();
     const [old, successor, ...more] = await keys();
     expect(more).toEqual([]);
@@ -576,7 +636,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
     expect(again.signer).toBe(first!.kid);
 
     // Once the successor's sign_from has passed, it signs, and the old key gets retire_at a day after.
-    await stack.db`UPDATE signing_keys SET publish_at = now() - interval '1 day 1 minute', sign_from = now() - interval '1 minute' WHERE kid = ${successor!.kid}`;
+    await stack.db.update(Update.table("signing_keys").key([successor!.kid]).set("publish_at", now().sub(days(1).add(minutes(1)))).set("sign_from", now().sub(minutes(1))));
     const b = await fresh();
     expect(b.signer).toBe(successor!.kid);
     expect(b.published).toEqual([first!.kid, successor!.kid]);
@@ -585,11 +645,11 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
     expect(current!.retire_at).toBeNull();
 
     // Past its retire_at it leaves the JWKS; a day after that, the table.
-    await stack.db`UPDATE signing_keys SET retire_at = now() - interval '1 hour' WHERE kid = ${first!.kid}`;
+    await stack.db.update(Update.table("signing_keys").key([first!.kid]).set("retire_at", now().sub(hours(1))));
     const c = await fresh();
     expect(c.published).toEqual([successor!.kid]);
     expect((await keys()).map((k) => k.kid)).toEqual([first!.kid, successor!.kid]);
-    await stack.db`UPDATE signing_keys SET retire_at = now() - interval '1 day 1 minute' WHERE kid = ${first!.kid}`;
+    await stack.db.update(Update.table("signing_keys").key([first!.kid]).set("retire_at", now().sub(days(1).add(minutes(1)))));
     const d = await fresh();
     expect(d.published).toEqual([successor!.kid]);
     expect((await keys()).map((k) => k.kid)).toEqual([successor!.kid]);
@@ -601,16 +661,26 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
     const kid = thumbprint(x);
     const der = privateKey.export({ format: "der", type: "pkcs8" });
     const jwk = { kty: "OKP", crv: "Ed25519", x, kid, alg: "EdDSA", use: "sig" };
-    await stack.db`
-      INSERT INTO signing_keys (kid, public_jwk, private_key_enc, publish_at, sign_from)
-      VALUES (${kid}, ${JSON.stringify(jwk)}::text::jsonb, ${stack.crypt.encrypt(der, kid)}, now() - interval '2 minutes', now() - interval '30 seconds')`;
+    await stack.db.insert(
+      Insert.into("signing_keys")
+        .set("kid", kid)
+        .set("public_jwk", jwk)
+        .set("private_key_enc", stack.crypt.encrypt(der, kid))
+        .set("publish_at", now().sub(minutes(2)))
+        .set("sign_from", now().sub(seconds(30))),
+    );
     const before = (await keys()).filter((k) => k.kid !== kid);
     const result = await fresh();
     expect(result.signer).toBe(kid);
     expect(result.jwks.find((k) => k.kid === kid)).toEqual(jwk);
     // The previous signer now retires a day after the new key's sign_from.
-    const [row] = await stack.db`SELECT retire_at, (SELECT sign_from FROM signing_keys WHERE kid = ${kid}) AS from FROM signing_keys WHERE kid = ${before.at(-1)!.kid}`;
-    expect(row.retire_at.getTime()).toBe(row.from.getTime() + 24 * 3600 * 1000);
+    const row = await stack.row(
+      Query.table("signing_keys")
+        .key([before.at(-1)!.kid])
+        .columns(["retire_at"])
+        .select("from", scalar(Query.table("signing_keys").key([kid]).columns(["sign_from"]))),
+    );
+    expect(row!.retire_at.getTime()).toBe(row!.from.getTime() + 24 * 3600 * 1000);
   });
 });
 

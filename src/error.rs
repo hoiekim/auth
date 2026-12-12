@@ -30,8 +30,7 @@ impl HttpError {
 #[derive(Debug)]
 pub enum Error {
     Http(HttpError),
-    Db(tokio_postgres::Error),
-    Pool,
+    Db(hoie_database_client::DbError),
     /// A signing key whose stored public half can't be used, by its kid
     /// (which is public).
     UnreadableKey(String),
@@ -47,18 +46,16 @@ impl Error {
     pub fn name(&self) -> &'static str {
         match self {
             Error::Http(_) => "HttpError",
-            Error::Db(_) => "PostgresError",
-            Error::Pool => "PoolError",
+            Error::Db(_) => "DatabaseError",
             Error::UnreadableKey(_) => "UnreadableKeyError",
             Error::Other(name) => name,
         }
     }
 
-    /// A unique-constraint violation, optionally of one constraint.
-    pub fn is_unique_violation(&self, constraint: Option<&str>) -> bool {
+    /// A unique-index violation, optionally of one index.
+    pub fn is_unique_violation(&self, index: Option<&str>) -> bool {
         let Error::Db(e) = self else { return false };
-        let Some(db) = e.as_db_error() else { return false };
-        db.code() == &tokio_postgres::error::SqlState::UNIQUE_VIOLATION && constraint.is_none_or(|c| db.constraint() == Some(c))
+        e.code == hoie_database_client::ErrorCode::UniqueViolation && index.is_none_or(|i| e.violates(i))
     }
 
     pub fn http_status(&self) -> Option<u16> {
@@ -75,18 +72,9 @@ impl From<HttpError> for Error {
     }
 }
 
-impl From<tokio_postgres::Error> for Error {
-    fn from(e: tokio_postgres::Error) -> Error {
+impl From<hoie_database_client::DbError> for Error {
+    fn from(e: hoie_database_client::DbError) -> Error {
         Error::Db(e)
-    }
-}
-
-impl From<deadpool_postgres::PoolError> for Error {
-    fn from(e: deadpool_postgres::PoolError) -> Error {
-        match e {
-            deadpool_postgres::PoolError::Backend(e) => Error::Db(e),
-            _ => Error::Pool,
-        }
     }
 }
 

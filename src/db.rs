@@ -1,201 +1,216 @@
-//! Postgres: a pool of five connections (docs/DESIGN.md §10), transactions
-//! whose outside effects wait for the commit, and the health check's ping.
+//! hoie-database: a pool of five connections (docs/DESIGN.md §10),
+//! transactions whose outside effects wait for the commit, the values and
+//! columns the rest of the server reads and writes, and the health check's
+//! ping.
+//!
+//! There is no SQL: a statement is a value built with the client's
+//! `Query`, `Insert`, `Update` and `Delete`, and names the key or index it
+//! reads.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use deadpool_postgres::{Hook, HookError, Manager, ManagerConfig, Object, Pool, RecyclingMethod, Runtime};
+use chrono::{DateTime, TimeZone, Utc};
+use hoie_database_client::{call, val, Client, Config, Db, Delete, Expr, Func, Insert, Query, Row, Rows, Timestamp, Transaction, Update, Value};
 use tokio::sync::watch;
-use tokio_postgres::config::ChannelBinding;
-use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::types::ToSql;
-use tokio_postgres::Row;
-use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::error::{Error, Result};
-use crate::pgurl::{self, SslMode, TlsFiles};
-use crate::tls::BoxError;
 
-pub type Param<'a> = &'a (dyn ToSql + Sync);
-
-/// A pool on DATABASE_URL, read as src/pgurl.rs reads it. It opens no
+/// The client on DATABASE_URL (`database://<database>:<password>@<host>`),
+/// with a pool of five connections unless the URL sets `pool`. It opens no
 /// connection until one is asked for.
-pub fn connect(url: &str) -> std::result::Result<Pool, Error> {
-    let s = pgurl::parse(url, &|name| std::env::var(name).ok()).map_err(|_| Error::Other("ConfigError"))?;
-    let mut config = tokio_postgres::Config::new();
-    config.user(&s.username).password(s.password.as_bytes()).dbname(&s.database).port(s.port);
-    match &s.path {
-        // tokio-postgres reaches a socket as `<directory>/.s.PGSQL.<port>`,
-        // so a socket named otherwise can't be reached.
-        Some(path) => match path.rsplit_once("/.s.PGSQL.").map(|(dir, port)| (dir, port.parse::<u16>())) {
-            Some((dir, Ok(port))) => {
-                config.host_path(if dir.is_empty() { "/" } else { dir }).port(port);
-            }
-            _ => {
-                config.host_path(path);
-            }
-        },
-        None => {
-            config.host(s.hostname.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(&s.hostname));
-        }
-    }
-    // The startup parameters: two by their own names, `database` overriding
-    // the path's, and the rest in `options`.
-    let (mut options, mut rest) = (String::new(), Vec::new());
-    for (name, value) in &s.startup {
-        match name.as_str() {
-            "application_name" => {
-                config.application_name(value);
-            }
-            "options" => options.clone_from(value),
-            "database" => {
-                config.dbname(value);
-            }
-            _ => rest.push((name.as_str(), value.as_str())),
-        }
-    }
-    let options = pgurl::options_with(&options, &rest);
-    if !options.is_empty() {
-        config.options(&options);
-    }
-    // A connection is given up on after 30 seconds unless told otherwise; 0
-    // waits for ever. The timeout covers the whole connection, so a server
-    // that takes the socket and never answers is given up on too: the pool's
-    // create timeout covers what tokio-postgres's (the socket alone) doesn't.
-    let connect_timeout = match s.connect_timeout {
-        None => Some(Duration::from_secs(30)),
-        Some(timeout) if !timeout.is_zero() => Some(timeout),
-        Some(_) => None,
-    };
-    if let Some(timeout) = connect_timeout {
-        config.connect_timeout(timeout);
-    }
-    config.channel_binding(match s.channel_binding.as_str() {
-        "require" => ChannelBinding::Require,
-        "prefer" => ChannelBinding::Prefer,
-        _ => ChannelBinding::Disable,
-    });
-    config.ssl_mode(match s.ssl_mode {
-        SslMode::Disable => tokio_postgres::config::SslMode::Disable,
-        SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
-        _ => tokio_postgres::config::SslMode::Require,
-    });
-    let recycle = ManagerConfig { recycling_method: RecyclingMethod::Fast };
-    let manager = match s.ssl_mode {
-        SslMode::Disable => Manager::from_config(config, tokio_postgres::NoTls, recycle),
-        mode => Manager::from_config(config, PostgresTls { mode, files: s.tls.clone() }, recycle),
-    };
-    let mut pool = Pool::builder(manager).max_size(5).runtime(Runtime::Tokio1).create_timeout(connect_timeout);
-    // A connection idle, or open, for longer than the URL allows is closed
-    // when next taken, and another opened in its place.
-    let (idle, lifetime) = (s.idle_timeout.filter(|d| !d.is_zero()), s.max_lifetime.filter(|d| !d.is_zero()));
-    if idle.is_some() || lifetime.is_some() {
-        pool =
-            pool.pre_recycle(Hook::sync_fn(
-                move |_, metrics| {
-                    if lifetime.is_some_and(|l| metrics.age() >= l) || idle.is_some_and(|i| metrics.last_used() >= i) {
-                        Err(HookError::message("expired"))
-                    } else {
-                        Ok(())
-                    }
-                },
-            ));
-    }
-    pool.build().map_err(|_| Error::Other("PoolError"))
+pub fn connect(url: &str) -> std::result::Result<Client, Error> {
+    Ok(Client::lazy(config(url)?))
 }
 
-/// TLS made for each connection from the URL's level and files.
-#[derive(Clone)]
-struct PostgresTls {
-    mode: SslMode,
-    files: TlsFiles,
+/// DATABASE_URL read as the client reads it. Never shown with the URL: it
+/// carries a password.
+pub fn config(url: &str) -> std::result::Result<Config, Error> {
+    let mut config = Config::from_url(url).map_err(|_| Error::Other("ConfigError"))?;
+    if config.database.is_empty() {
+        return Err(Error::Other("ConfigError"));
+    }
+    if !has_param(url, "pool") {
+        config.pool_size = 5;
+    }
+    Ok(config)
 }
 
-impl<S> MakeTlsConnect<S> for PostgresTls
-where
-    MakeRustlsConnect: MakeTlsConnect<S>,
-    <MakeRustlsConnect as MakeTlsConnect<S>>::Error: Into<BoxError>,
-{
-    type Stream = <MakeRustlsConnect as MakeTlsConnect<S>>::Stream;
-    type TlsConnect = <MakeRustlsConnect as MakeTlsConnect<S>>::TlsConnect;
-    type Error = BoxError;
+fn has_param(url: &str, name: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else { return false };
+    query.split('&').any(|pair| pair.split_once('=').map_or(pair, |(key, _)| key) == name)
+}
 
-    fn make_tls_connect(&mut self, hostname: &str) -> std::result::Result<Self::TlsConnect, BoxError> {
-        let config = crate::tls::postgres_config(self.mode, &self.files)?;
-        MakeRustlsConnect::new(config).make_tls_connect(hostname).map_err(Into::into)
+// ---------------------------------------------------------------------------
+// Values bound into statements
+
+/// A moment, to the microsecond.
+pub fn time(at: DateTime<Utc>) -> Value {
+    Value::Timestamp(at.timestamp_micros())
+}
+
+/// A value that may be absent: NULL when it is.
+pub fn opt<T: Into<Value>>(value: Option<T>) -> Value {
+    value.map_or(Value::Null, Into::into)
+}
+
+/// A list of text, for a text-list column or `in_list`.
+pub fn texts<S: AsRef<str>>(values: &[S]) -> Value {
+    Value::List(values.iter().map(|v| Value::Text(v.as_ref().to_string())).collect())
+}
+
+/// The moment a text names (RFC 3339, already checked), read by the
+/// database; NULL for none.
+pub fn parse_time(text: Option<&str>) -> Expr {
+    match text {
+        Some(text) => call(Func::ParseTimestamp, [val(text)]),
+        None => Expr::Value(Value::Null),
     }
 }
+
+/// A moment read from the database.
+pub fn chrono(t: Timestamp) -> DateTime<Utc> {
+    Utc.timestamp_micros(t.micros()).single().unwrap_or(DateTime::<Utc>::MIN_UTC)
+}
+
+/// The columns of a row, read as the server's code uses them.
+pub trait Columns {
+    fn text(&self, column: &str) -> Result<String>;
+    fn opt_text(&self, column: &str) -> Result<Option<String>>;
+    fn int(&self, column: &str) -> Result<i64>;
+    fn flag(&self, column: &str) -> Result<bool>;
+    fn bytes(&self, column: &str) -> Result<Vec<u8>>;
+    fn texts(&self, column: &str) -> Result<Vec<String>>;
+    fn time(&self, column: &str) -> Result<DateTime<Utc>>;
+    fn opt_time(&self, column: &str) -> Result<Option<DateTime<Utc>>>;
+    fn json(&self, column: &str) -> Result<serde_json::Value>;
+}
+
+impl Columns for Row {
+    fn text(&self, column: &str) -> Result<String> {
+        Ok(self.get(column)?)
+    }
+
+    fn opt_text(&self, column: &str) -> Result<Option<String>> {
+        Ok(self.get(column)?)
+    }
+
+    fn int(&self, column: &str) -> Result<i64> {
+        Ok(self.get(column)?)
+    }
+
+    fn flag(&self, column: &str) -> Result<bool> {
+        Ok(self.get(column)?)
+    }
+
+    fn bytes(&self, column: &str) -> Result<Vec<u8>> {
+        Ok(self.get(column)?)
+    }
+
+    /// A list of text; NULL reads as empty.
+    fn texts(&self, column: &str) -> Result<Vec<String>> {
+        Ok(self.get::<Option<Vec<String>>>(column)?.unwrap_or_default())
+    }
+
+    fn time(&self, column: &str) -> Result<DateTime<Utc>> {
+        Ok(chrono(self.get(column)?))
+    }
+
+    fn opt_time(&self, column: &str) -> Result<Option<DateTime<Utc>>> {
+        Ok(self.get::<Option<Timestamp>>(column)?.map(chrono))
+    }
+
+    fn json(&self, column: &str) -> Result<serde_json::Value> {
+        Ok(self.get(column)?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
 
 /// Where a statement runs: on any pooled connection, or inside a transaction.
 /// Functions that can be called from either take one of these.
 #[derive(Clone, Copy)]
 pub enum Q<'a> {
-    Pool(&'a Pool),
+    Pool(&'a Client),
     Tx(&'a Tx),
 }
 
-impl<'a> Q<'a> {
-    pub async fn query(self, sql: &str, params: &[Param<'_>]) -> Result<Vec<Row>> {
-        match self {
-            Q::Pool(pool) => {
-                let conn = pool.get().await?;
-                let statement = conn.prepare_cached(sql).await?;
-                Ok(conn.query(&statement, params).await?)
-            }
-            Q::Tx(tx) => {
-                let conn = tx.conn();
-                let statement = conn.prepare_cached(sql).await?;
-                Ok(conn.query(&statement, params).await?)
-            }
-        }
+impl Q<'_> {
+    pub async fn query(self, query: Query) -> Result<Vec<Row>> {
+        let rows = match self {
+            Q::Pool(client) => client.query(query).await?,
+            Q::Tx(tx) => tx.tx().query(query).await?,
+        };
+        Ok(rows.into_vec())
     }
 
     /// The first row, if there is one.
-    pub async fn first(self, sql: &str, params: &[Param<'_>]) -> Result<Option<Row>> {
-        Ok(self.query(sql, params).await?.into_iter().next())
+    pub async fn first(self, query: Query) -> Result<Option<Row>> {
+        Ok(self.query(query).await?.into_iter().next())
     }
 
     /// The one row a statement always returns.
-    pub async fn one(self, sql: &str, params: &[Param<'_>]) -> Result<Row> {
-        self.first(sql, params).await?.ok_or(Error::Other("NoRowError"))
+    pub async fn one(self, query: Query) -> Result<Row> {
+        self.first(query).await?.ok_or(Error::Other("NoRowError"))
     }
 
-    pub async fn execute(self, sql: &str, params: &[Param<'_>]) -> Result<u64> {
-        match self {
-            Q::Pool(pool) => {
-                let conn = pool.get().await?;
-                let statement = conn.prepare_cached(sql).await?;
-                Ok(conn.execute(&statement, params).await?)
-            }
-            Q::Tx(tx) => {
-                let conn = tx.conn();
-                let statement = conn.prepare_cached(sql).await?;
-                Ok(conn.execute(&statement, params).await?)
-            }
-        }
+    /// Whether the query finds a row.
+    pub async fn exists(self, query: Query) -> Result<bool> {
+        Ok(self.first(query.limit(1)).await?.is_some())
+    }
+
+    /// The database's clock: in a transaction, the moment it began.
+    pub async fn now(self) -> Result<Timestamp> {
+        let row = self.one(Query::row().select("now", hoie_database_client::now())).await?;
+        Ok(row.get("now")?)
+    }
+
+    pub async fn insert(self, insert: Insert) -> Result<Rows> {
+        Ok(match self {
+            Q::Pool(client) => client.insert(insert).await?,
+            Q::Tx(tx) => tx.tx().insert(insert).await?,
+        })
+    }
+
+    pub async fn update(self, update: Update) -> Result<Rows> {
+        Ok(match self {
+            Q::Pool(client) => client.update(update).await?,
+            Q::Tx(tx) => tx.tx().update(update).await?,
+        })
+    }
+
+    pub async fn delete(self, delete: Delete) -> Result<Rows> {
+        Ok(match self {
+            Q::Pool(client) => client.delete(delete).await?,
+            Q::Tx(tx) => tx.tx().delete(delete).await?,
+        })
     }
 }
 
 type Effect = Box<dyn FnOnce() + Send>;
 
-/// A transaction whose side effects outside Postgres (emails, alerts) run
-/// only once it has committed, so nothing announces a change that rolled
-/// back. Dropped without `commit` or `finish`, it rolls back.
+/// A transaction whose side effects outside the database (emails, alerts)
+/// run only once it has committed, so nothing announces a change that
+/// rolled back. It has the database's write lock from its start to its
+/// end: what it reads cannot change under it, and other writers wait for
+/// it, so it holds nothing slower than the database (a password hash, a
+/// request elsewhere) while it is open. A write through the pool while one
+/// is open waits for it to end. Dropped without `commit` or `finish`, it
+/// rolls back.
 pub struct Tx {
-    conn: Option<Object>,
+    tx: Option<Transaction>,
     effects: Mutex<Vec<Effect>>,
 }
 
 impl Tx {
-    pub async fn begin(pool: &Pool) -> Result<Tx> {
-        let conn = pool.get().await?;
-        conn.batch_execute("BEGIN").await?;
-        Ok(Tx { conn: Some(conn), effects: Mutex::new(Vec::new()) })
+    pub async fn begin(client: &Client) -> Result<Tx> {
+        Ok(Tx { tx: Some(client.begin().await?), effects: Mutex::new(Vec::new()) })
     }
 
-    fn conn(&self) -> &Object {
-        self.conn.as_ref().expect("the transaction is open")
+    fn tx(&self) -> &Transaction {
+        self.tx.as_ref().expect("the transaction is open")
     }
 
     pub fn q(&self) -> Q<'_> {
@@ -208,12 +223,8 @@ impl Tx {
     }
 
     pub async fn commit(mut self) -> Result<()> {
-        let conn = self.conn.take().expect("the transaction is open");
-        if let Err(e) = conn.batch_execute("COMMIT").await {
-            let _ = conn.batch_execute("ROLLBACK").await;
-            return Err(e.into());
-        }
-        drop(conn);
+        let tx = self.tx.take().expect("the transaction is open");
+        tx.commit().await?;
         for effect in std::mem::take(&mut *self.effects.lock().unwrap()) {
             effect();
         }
@@ -221,8 +232,8 @@ impl Tx {
     }
 
     pub async fn rollback(mut self) {
-        if let Some(conn) = self.conn.take() {
-            let _ = conn.batch_execute("ROLLBACK").await;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.rollback().await;
         }
     }
 
@@ -242,57 +253,43 @@ impl Tx {
     }
 }
 
-impl Drop for Tx {
-    fn drop(&mut self) {
-        // A request that failed or was cancelled part-way: the connection goes
-        // back to the pool only once its transaction is gone.
-        if let Some(conn) = self.conn.take() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = conn.batch_execute("ROLLBACK").await;
-                });
-            }
-        }
-    }
-}
-
 // Below the pool's 5, so stalled pings never take every connection.
 const MAX_PINGS: usize = 2;
 
-/// Answers within a bounded time, with at most MAX_PINGS queries in the pool.
+/// Answers within a bounded time, with at most MAX_PINGS requests in the pool.
 ///
-/// A caller that stops waiting can't cancel its query, which keeps its place
-/// in the pool until the database answers. So callers that arrive while a
-/// query runs share it, and share one answer that settles when the query does
-/// or when the timeout passes, whichever comes first. After a timeout the
-/// next caller sends a fresh query, which another connection can answer when
-/// only one is stuck; once MAX_PINGS are stuck, callers get the last
-/// timed-out answer at once.
+/// A caller that stops waiting can't cancel its request, which keeps its
+/// place in the pool until the database answers. So callers that arrive
+/// while a ping runs share it, and share one answer that settles when the
+/// ping does or when the timeout passes, whichever comes first. After a
+/// timeout the next caller sends a fresh ping, which another connection can
+/// answer when only one is stuck; once MAX_PINGS are stuck, callers get the
+/// last timed-out answer at once.
 pub struct Pinger {
-    pool: Pool,
+    client: Client,
     timeout: Duration,
-    queries: Arc<AtomicUsize>,
+    pings: Arc<AtomicUsize>,
     answer: Mutex<watch::Receiver<Option<bool>>>,
 }
 
 impl Pinger {
-    pub fn new(pool: Pool, timeout: Duration) -> Pinger {
+    pub fn new(client: Client, timeout: Duration) -> Pinger {
         let (_, settled) = watch::channel(Some(true));
-        Pinger { pool, timeout, queries: Arc::new(AtomicUsize::new(0)), answer: Mutex::new(settled) }
+        Pinger { client, timeout, pings: Arc::new(AtomicUsize::new(0)), answer: Mutex::new(settled) }
     }
 
     pub async fn ping(&self) -> bool {
         let mut answer = {
             let mut current = self.answer.lock().unwrap();
             let answering = current.borrow().is_none();
-            if !answering && self.queries.load(Ordering::SeqCst) < MAX_PINGS {
+            if !answering && self.pings.load(Ordering::SeqCst) < MAX_PINGS {
                 let (tx, rx) = watch::channel(None);
                 let tx = Arc::new(tx);
-                self.queries.fetch_add(1, Ordering::SeqCst);
-                let (pool, queries, done) = (self.pool.clone(), self.queries.clone(), tx.clone());
+                self.pings.fetch_add(1, Ordering::SeqCst);
+                let (client, pings, done) = (self.client.clone(), self.pings.clone(), tx.clone());
                 tokio::spawn(async move {
-                    let ok = async { Q::Pool(&pool).query("SELECT 1", &[]).await.is_ok() }.await;
-                    queries.fetch_sub(1, Ordering::SeqCst);
+                    let ok = client.ping().await.is_ok();
+                    pings.fetch_sub(1, Ordering::SeqCst);
                     done.send_if_modified(|v| v.is_none().then(|| *v = Some(ok)).is_some());
                 });
                 let timeout = self.timeout;
@@ -306,5 +303,30 @@ impl Pinger {
         };
         let settled = answer.wait_for(|v| v.is_some()).await.map(|v| *v);
         matches!(settled, Ok(Some(true)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_pool_is_five_unless_the_url_says() {
+        assert_eq!(config("database://auth:pw@127.0.0.1:5454").unwrap().pool_size, 5);
+        assert_eq!(config("database://auth:pw@127.0.0.1:5454?pool=3").unwrap().pool_size, 3);
+    }
+
+    #[test]
+    fn only_a_database_url_that_names_a_database_is_taken() {
+        assert!(config("postgres://auth:pw@localhost:5432/auth").is_err());
+        assert!(config("database://:admin@127.0.0.1:5454").is_err());
+        assert_eq!(config("database://pw@127.0.0.1/auth").unwrap().database, "auth");
+    }
+
+    #[test]
+    fn moments_keep_their_microseconds() {
+        let at = Utc.timestamp_micros(1_767_268_800_123_456).single().unwrap();
+        assert_eq!(time(at), Value::Timestamp(1_767_268_800_123_456));
+        assert_eq!(chrono(Timestamp(1_767_268_800_123_456)), at);
     }
 }

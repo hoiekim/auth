@@ -4,11 +4,12 @@
 //! Attestation is "none". The challenge travels sealed and is accepted once.
 
 use chrono::{DateTime, Utc};
+use hoie_database_client::{col, now, Insert, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::crypto::new_id;
-use crate::db::Q;
+use crate::db::{Columns, Q};
 use crate::error::Result;
 use crate::throttle::once;
 use crate::util::{from_b64, iso, iso_opt};
@@ -25,20 +26,24 @@ pub fn passkey_json(id: &str, name: &str, created_at: &DateTime<Utc>, last_used_
     json!({ "id": id, "name": name, "created_at": iso(created_at), "last_used_at": iso_opt(last_used_at) })
 }
 
+fn user_passkeys(user_id: &str) -> Query {
+    Query::table("passkeys").index("passkeys_user", KeyRange::eq([user_id]))
+}
+
 pub async fn list_passkeys(q: Q<'_>, user_id: &str) -> Result<Vec<Value>> {
-    let rows = q.query("SELECT id, name, created_at, last_used_at FROM passkeys WHERE user_id = $1 ORDER BY created_at", &[&user_id]).await?;
+    let rows = q.query(user_passkeys(user_id).order_by(col("created_at")).columns(["id", "name", "created_at", "last_used_at"])).await?;
     let mut out = Vec::new();
     for r in &rows {
-        out.push(passkey_json(&r.try_get::<_, String>("id")?, &r.try_get::<_, String>("name")?, &r.try_get("created_at")?, &r.try_get("last_used_at")?));
+        out.push(passkey_json(&r.text("id")?, &r.text("name")?, &r.time("created_at")?, &r.opt_time("last_used_at")?));
     }
     Ok(out)
 }
 
 pub async fn registration_options(app: &App, user_id: &str, username: &str, name: &str, attachment: Option<&str>) -> Result<Value> {
-    let rows = app.db().query("SELECT credential_id FROM passkeys WHERE user_id = $1", &[&user_id]).await?;
+    let rows = app.db().query(user_passkeys(user_id).columns(["credential_id"])).await?;
     let mut existing: Vec<Vec<u8>> = Vec::new();
     for r in &rows {
-        existing.push(r.try_get("credential_id")?);
+        existing.push(r.bytes("credential_id")?);
     }
     let challenge = new_challenge();
     let options = creation_options(&rp(app), &challenge, user_id.as_bytes(), username, if name.is_empty() { username } else { name }, &existing, attachment);
@@ -59,10 +64,16 @@ pub async fn finish_registration(q: Q<'_>, app: &App, user_id: &str, registratio
     let Some(cred) = verify_registration(&rp(app), challenge, response) else { return Ok(None) };
     let id = new_id("pk");
     let rows = q
-        .query(
-            "INSERT INTO passkeys (id, user_id, credential_id, public_key, sign_count, name) VALUES ($1, $2, $3, $4, $5, $6)
-             ON CONFLICT (credential_id) DO NOTHING RETURNING id",
-            &[&id, &user_id, &cred.id, &cred.public_key, &cred.sign_count, &name],
+        .insert(
+            Insert::into("passkeys")
+                .set("id", id.as_str())
+                .set("user_id", user_id)
+                .set("credential_id", cred.id)
+                .set("public_key", cred.public_key)
+                .set("sign_count", cred.sign_count)
+                .set("name", name)
+                .on_conflict_do_nothing_on("passkeys_credential_id_key")
+                .returning(["id"]),
         )
         .await?;
     Ok((rows.len() == 1).then_some(id))
@@ -85,17 +96,21 @@ pub async fn finish_authentication(app: &App, state: Option<&str>, response: Opt
     let q = app.db();
     let row = q
         .first(
-            "SELECT p.id, p.user_id, p.credential_id, p.public_key, p.sign_count
-             FROM passkeys p JOIN users u ON u.id = p.user_id
-             WHERE p.credential_id = $1 AND u.disabled_at IS NULL AND u.kind = 'person'",
-            &[&from_b64(credential_id)],
+            Query::table("passkeys")
+                .alias("p")
+                .index("passkeys_credential_id_key", KeyRange::eq([from_b64(credential_id)]))
+                .join(Query::table("users").alias("u").key([col("p.user_id")]).filter(col("u.disabled_at").is_null().and(col("u.kind").eq("person"))))
+                .select("id", col("p.id"))
+                .select("user_id", col("p.user_id"))
+                .select("public_key", col("p.public_key"))
+                .select("sign_count", col("p.sign_count")),
         )
         .await?;
     let Some(row) = row else { return Ok(None) };
     if !once(q, &format!("once:webauthn:{challenge}")).await? {
         return Ok(None);
     }
-    let Some(sign_count) = verify_assertion(&rp(app), challenge, &row.try_get::<_, Vec<u8>>("public_key")?, row.try_get("sign_count")?, response) else { return Ok(None) };
-    q.execute("UPDATE passkeys SET sign_count = $2, last_used_at = now() WHERE id = $1", &[&row.try_get::<_, String>("id")?, &sign_count]).await?;
-    Ok(Some(row.try_get("user_id")?))
+    let Some(sign_count) = verify_assertion(&rp(app), challenge, &row.bytes("public_key")?, row.int("sign_count")?, response) else { return Ok(None) };
+    q.update(Update::table("passkeys").key([row.text("id")?]).set("sign_count", sign_count).set("last_used_at", now())).await?;
+    Ok(Some(row.text("user_id")?))
 }

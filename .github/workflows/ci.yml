@@ -18,11 +18,26 @@ concurrency:
 jobs:
   # The server: formatted, lint-clean, its unit tests, and then the
   # conformance suite run against it, with the TypeScript beside it
-  # (client/, conformance/) typechecked and tested.
+  # (client/, conformance/, scripts/) typechecked and tested.
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
+      # The suite makes a database of its own for each stack it starts, as
+      # the administrator (conformance/README.md).
+      database:
+        image: hoie/database:0.1.5
+        env:
+          DATABASE_ADMIN_PASSWORD: auth
+        ports:
+          - 5454:5454
+        options: >-
+          --health-cmd "database ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+      # Only for the cutover's copy from Postgres
+      # (scripts/migrate-from-postgres.test.ts): it goes when the script does.
       postgres:
         image: postgres:16-alpine
         env:
@@ -37,7 +52,8 @@ jobs:
           --health-timeout 5s
           --health-retries 15
     env:
-      TEST_DATABASE_URL: postgres://auth:auth@localhost:5432/auth
+      TEST_DATABASE_URL: database://:auth@localhost:5454
+      TEST_POSTGRES_URL: postgres://auth:auth@localhost:5432/auth
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -65,14 +81,14 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      # Every conformance file, the server just built under test, and the
-      # client's tests.
+      # Every conformance file, the server just built under test, the
+      # client's tests and the cutover script's.
       - name: Test
         run: bun test
 
   # Builds the production image without pushing it, starts it against a real
-  # Postgres and stops it, so a broken Dockerfile, entry point or shutdown
-  # fails the PR instead of CD after merge.
+  # hoie-database and stops it, so a broken Dockerfile, entry point or
+  # shutdown fails the PR instead of CD after merge.
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -84,11 +100,15 @@ jobs:
       - name: Build image
         run: docker build --tag auth:ci .
 
-      - name: Start it against Postgres
+      - name: Start it against hoie-database
+        env:
+          DATABASE_ADMIN_PASSWORD: admin
+          DATABASE_PASSWORD: auth
         run: |
           docker network create ci
-          docker run -d --name db --network ci \
-            -e POSTGRES_USER=auth -e POSTGRES_PASSWORD=auth -e POSTGRES_DB=auth postgres:16-alpine
+          docker run -d --name db --network ci -e DATABASE_ADMIN_PASSWORD hoie/database:0.1.5
+          for i in $(seq 1 60); do docker exec db database ping >/dev/null 2>&1 && break; sleep 1; done
+          docker exec -e DATABASE_PASSWORD db database create auth
           # A services file with one of each kind of client, mounted the way
           # a deployment would.
           cat > "$RUNNER_TEMP/services.json" <<'JSON'
@@ -101,12 +121,12 @@ jobs:
           JSON
           # Docker runs the image's own HEALTHCHECK; only its interval is
           # shortened, so the status turns within seconds. It keeps failing
-          # while Postgres finishes starting and the migrations run. The port
+          # while the server creates the schema. The port
           # is published so the runner can ask for the discovery document:
           # the image has no HTTP client but the server's own health check.
           docker run -d --name auth --network ci --health-interval 1s -p 127.0.0.1:3000:3000 \
             -v "$RUNNER_TEMP/services.json:/etc/auth/services.json:ro" \
-            -e DATABASE_URL=postgres://auth:auth@db:5432/auth \
+            -e DATABASE_URL="database://auth:$DATABASE_PASSWORD@db:5454" \
             -e ISSUER_URL=https://auth.example.com \
             -e SERVICES_FILE=/etc/auth/services.json \
             -e AUTH_ENCRYPTION_KEY="$(openssl rand -base64 32)" \

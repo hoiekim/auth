@@ -2,19 +2,22 @@
 
 Tests that start the server as a process, configured through its
 environment as a deployment would, and reach it only over HTTP, SMTP, the
-CLI and Postgres (`docs/DESIGN.md` §16).
+CLI and the database (`docs/DESIGN.md` §16).
 
 ```sh
 cargo build --release --locked
-TEST_DATABASE_URL=postgres://auth:auth@localhost:5432/auth bun test                           # every file, and the client's tests
-TEST_DATABASE_URL=postgres://auth:auth@localhost:5432/auth bun test conformance/oauth.test.ts
+TEST_DATABASE_URL=database://:<admin password>@localhost:5454 bun test                           # every file, and the client's and scripts' tests
+TEST_DATABASE_URL=database://:<admin password>@localhost:5454 bun test conformance/oauth.test.ts
 ```
 
-Every file skips without `TEST_DATABASE_URL`; each makes and drops a schema
-of its own. `AUTH_BIN` runs another binary in place of
+`TEST_DATABASE_URL` is the administrator's URL of a hoie-database server
+(it names no database): every file skips without it, and each `Stack` makes
+a database of its own on it and drops it after. `TEST_POSTGRES_URL` adds the
+cutover script's copy from Postgres (`scripts/migrate-from-postgres.test.ts`),
+skipped without it. `AUTH_BIN` runs another binary in place of
 `target/release/auth`. `bunfig.toml` preloads `preload.ts`, which fails a
 test for what the header guard and the fakes below found during it.
-`harness.ts` has the rest: `Stack` (a server with its own schema, SMTP
+`harness.ts` has the rest: `Stack` (a server with its own database, SMTP
 server, webhooks and range API), `Browser`, `backChannel`, and the fakes.
 
 ## How answers are checked

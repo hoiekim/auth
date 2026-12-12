@@ -2,11 +2,13 @@
 //! recovery code when the account has TOTP; or a passkey, which is two
 //! factors by itself.
 
+use hoie_database_client::{col, count, KeyRange, Query};
 use serde_json::{json, Value};
 
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::crypto::{is_token, random_token, sha256};
+use crate::db::Columns;
 use crate::emails::security_notice;
 use crate::error::{Error, HttpError, Result};
 use crate::factors::{check_second_factor, factors_of};
@@ -16,7 +18,7 @@ use crate::passkeys::{authentication_options, finish_authentication};
 use crate::server::Ctx;
 use crate::sessions::{load_session, require_origin, session_cookie, sign_in_session};
 use crate::throttle::{clear, failure_wait, hit, record_failure};
-use crate::users::{find_user, find_user_by_login};
+use crate::users::{find_user, find_user_by_login, set_password_hash};
 use crate::util::{b64url, form_encode, js_trim, utf16_prefix};
 
 const PENDING: &str = "pending";
@@ -159,7 +161,7 @@ pub async fn post_login(ctx: Ctx) -> Result<Response> {
     // first sign-in that proves the password (§13).
     if check.rehash {
         let fresh = app.hasher.hash(password).await;
-        app.db().execute("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1", &[&user.id, &fresh]).await?;
+        set_password_hash(app.db(), &user.id, &fresh).await?;
     }
 
     let factors = factors_of(app.db(), &user.id).await?;
@@ -281,10 +283,11 @@ pub async fn complete_sign_in(app: &App, req: &Request, ip: Option<&str>, user_i
         let q = tx.q();
         let history = q
             .one(
-                "SELECT count(*)::int AS logins,
-                        (count(*) FILTER (WHERE detail->>'device' = $2))::int AS on_device
-                 FROM audit WHERE user_id = $1 AND action = 'login.ok'",
-                &[&user_id, &device_id],
+                Query::table("audit")
+                    .index("audit_user", KeyRange::eq([user_id]))
+                    .filter(col("action").eq("login.ok"))
+                    .select("logins", count())
+                    .select("on_device", count().filter(col("detail").json_text(["device"]).eq(device_id.as_str()))),
             )
             .await?;
         let previous = previous.as_ref().map(|p| (p.id.as_str(), p.user_id.as_str()));
@@ -298,7 +301,7 @@ pub async fn complete_sign_in(app: &App, req: &Request, ip: Option<&str>, user_i
                 tx.after(move || mailing.mail(message));
             }
         }
-        if history.try_get::<_, i32>("logins")? > 0 && history.try_get::<_, i32>("on_device")? == 0 {
+        if history.int("logins")? > 0 && history.int("on_device")? == 0 {
             if let Some(email) = email {
                 let browser = utf16_prefix(user_agent.as_deref().unwrap_or("unknown"), 200);
                 let detail = match ip {

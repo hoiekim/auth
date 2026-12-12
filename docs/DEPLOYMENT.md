@@ -10,8 +10,8 @@ limits) is the deployment's own configuration (`docs/DESIGN.md` §2).
 `Dockerfile` builds it (`docker build .`), and CD publishes it (§2). Its
 builder, on `rust:1.97.0-slim-bookworm` (the version `rust-toolchain.toml`
 pins), runs the unit tests and compiles one binary from `Cargo.lock`'s exact
-dependencies, with the migrations and assets of `src/` built in. The
-conformance suite, which needs Postgres, runs in CI instead, and CD
+dependencies, with the schema and assets of `src/` built in. The
+conformance suite, which needs a database server, runs in CI instead, and CD
 publishes only commits whose CI passed. Its runtime, on
 `debian:bookworm-slim`, holds that binary alone, owned by root and run as
 `nobody`. `auth` is the server, `auth cli <command>` the break-glass CLI,
@@ -19,13 +19,14 @@ and `auth healthcheck` what its `HEALTHCHECK` runs.
 
 **Health.** `HEALTHCHECK` runs `GET /healthz` every 30 seconds. It answers
 200 when the database answers within two seconds, and 503 otherwise. At
-start the server applies pending migrations under an advisory lock and
-makes sure a signing key exists; until then `/healthz` answers 503 and every
-other request 503 with `Retry-After`, so a copy starting before Postgres
-waits for it rather than exiting. A copy waiting for another's migration
-logs `migrate: waiting for the migration lock, held by Postgres backend
-<pid>`; if that backend belongs to no running copy,
-`SELECT pg_terminate_backend(<pid>)` frees the lock.
+start the server brings the schema up to date under the database's named
+lock `auth.migrate` (`docs/DESIGN.md` §8) and makes sure a signing key
+exists; until then `/healthz` answers 503 and every other request 503 with
+`Retry-After`, so a copy starting before the database waits for it rather
+than exiting. A copy waiting for another's migration logs `migrate: waiting
+for the migration lock, held by another copy`, and gives up and starts over
+after a minute. The lock goes with the connection that holds it, so a copy
+that stopped holds nothing.
 
 **Stopping.** On SIGTERM the server stops accepting connections, finishes
 the requests in flight, closes its database pool and exits 0. The `CMD` is
@@ -83,14 +84,16 @@ one image checked serving side by side with a Bun copy on one database
 `sha-35e5e74` with a rolling deploy, its database and configuration as they
 are, before it takes any later image. Check the deployment against §16's
 list of what differs first: some `DATABASE_URL` parameters, the TLS
-certificate Postgres presents, a `.env` file (the server reads none), the
+certificate the database presents, a `.env` file (the server reads none), the
 CLI's name in runbooks (`auth cli`, below), and the user the image runs as,
 `nobody` (65534), which must be able to read a mounted services file.
 
 **Rolling back.** Following releases, revert the change here, which
 releases and deploys the code before it, or pin the previous digest until a
-fix lands. Pinned, move the pin back. Migrations are expand-only, so the
-previous image runs against the newer schema either way. An image from
+fix lands. Pinned, move the pin back. The schema only grows, so the
+previous image runs against the newer schema either way, back to the first
+image on hoie-database; an image before that runs on Postgres (§3,
+"Moving from Postgres"). An image from
 before services could be registered on the admin page reads only the
 services file: before rolling back to one, declare the registered services
 in the file, or their apps stop signing people in.
@@ -107,7 +110,7 @@ bearer token.
 | Variable | Required | Default | Purpose |
 |---|---|---|---|
 | `PORT` | no | `3000` (the image sets it) | HTTP listen port |
-| `DATABASE_URL` | yes | — | Postgres connection string for the auth database: TLS and other parameters below |
+| `DATABASE_URL` | yes | — | The auth database on hoie-database, `database://<database>:<password>@host[:port]`: TLS and other settings below |
 | `ISSUER_URL` | yes | — | The issuer: the https origin browsers and apps reach auth at, with no path. It is every token's `iss` and the passkeys' RP ID, so changing it signs everyone out and invalidates every passkey. |
 | `SERVICES_FILE` | no | none | Path to a services file inside the container (below) |
 | `AUTH_ENCRYPTION_KEY` | yes | — | 32 random bytes, base64 (`openssl rand -base64 32`), optionally written `v<N>:<base64>` to give it a version (a bare key is version 1). Encrypts signing keys and TOTP secrets at rest. Keep a copy offline: a restored backup is useless without it. |
@@ -127,43 +130,35 @@ Secrets (`DATABASE_URL`, `AUTH_ENCRYPTION_KEY` and `AUTH_DECRYPTION_KEYS`, the p
 a token in `ALERT_WEBHOOK_URL`, `MONITOR_EVENTS_TOKEN`) come from the deployment's secret store into
 the environment, never from the image or the database.
 
-### Connecting to Postgres
+### Connecting to the database
 
-`DATABASE_URL` is `postgres://user:password@host:port/database`, with
-anything in it percent-encoded, and these query parameters:
+`DATABASE_URL` is `database://<database>:<password>@host[:port][?settings]`,
+read by hoie-database's client: the port is 5454 unless given, the
+database is the user part (or the path, `database://x:<password>@host/<database>`,
+when there is one), and the database and password may be percent-encoded.
+The administrator's URL, which names no database, is refused: auth never
+holds the administrator's password. The settings:
 
-- **`sslmode`**, for TLS to Postgres: `disable`, the default, never asks
-  for it; `prefer` (or `allow`) takes it when the server offers it;
-  `require` insists on it. None of these three checks the server's
-  certificate. `verify-ca` checks that it chains to a trusted root, and
-  `verify-full` that it also names the host. Anything else refuses the
-  start.
-- **`sslrootcert=<file>`** makes that PEM file the only root trusted, and
-  means `verify-full` unless `sslmode` says `verify-ca`; it can be the
-  server's own self-signed certificate, made as Postgres's documentation
-  shows (`openssl req -x509 …`). `sslrootcert=system` checks against the
-  usual roots instead: the public ones, the host's store, `SSL_CERT_FILE`,
-  and the PEM file `NODE_EXTRA_CA_CERTS` names, which is where a private CA
-  goes. A certificate with no DNS names may name the host in its common
-  name. A file that can't be read fails each connection, not the start.
-- **`sslcert=<file>&sslkey=<file>`** shows a client certificate, and asks
-  for TLS.
-- **`application_name`**, and any other parameter that isn't the client's
-  own (`statement_timeout=5000`, `search_path=…`), goes to Postgres as a
-  setting for every connection.
-- `connect_timeout` (seconds, default 30, `0` for none), `idle_timeout` and
-  `max_lifetime` (seconds) for the pool's connections; `channel_binding`
-  (`disable`, the default, `prefer` or `require`); and `host`, `port`,
-  `user`, `password` and `dbname`, which win over the URL's own.
-  libpq's keywords for its own connection (`keepalives`,
-  `target_session_attrs` and the like) are read past.
+- **TLS.** Without a setting the connection is in the clear, the password
+  included, which is right only on a network nobody else can listen on,
+  such as a host's own container network. `tls_ca=<file>` turns TLS on and
+  verifies the server against the authorities in that PEM file and no
+  other; `tls=on` verifies it against the system's (the public ones, or the
+  file `SSL_CERT_FILE` names). The certificate must name the host, as a DNS
+  name or an address: `tls_name=<name>` names what it must be for instead,
+  when the host is an address or a name only a container network knows.
+  `tls_cert=<file>` takes exactly the certificate in that file, whatever its
+  name and dates. A client that asks for TLS never goes on without it, and a
+  file that can't be read fails each connection, not the start. Over any
+  network the deployment doesn't control, use `tls_ca`.
+- **`pool`**, the connections the server keeps, 5 unless given, and at
+  least 2: the migration and housekeeping locks each keep one while they
+  work through another.
+- `connect_timeout`, `statement_timeout` and `lock_wait`, in seconds, and
+  `name`, which names the server's connections to the database.
 
-What the URL leaves out comes from `PGHOST`, `PGPORT`, `PGUSER`,
-`PGPASSWORD`, `PGSSLMODE`, `PGAPPNAME`, `PGOPTIONS`, `PGCONNECT_TIMEOUT` and
-`PGCHANNELBINDING`; `PGDATABASE`, though, wins over the URL's database. A
-host that is a directory (`?host=/var/run/postgresql`) is a Unix socket,
-where there is no TLS. Over any network the deployment doesn't control,
-use `verify-full`.
+Any other setting, a malformed URL or one that names no database refuses
+the start, without echoing the URL.
 
 ### Services
 
@@ -196,7 +191,7 @@ copy.
 Run the CLI inside a running container (`docker exec <container> auth cli
 …`). Every change it makes to users, access, secrets, encryption or
 imported data is audited as `host-cli` and alerted. Every command but
-`help` applies pending migrations first, which is neither audited nor
+`help` brings the schema up to date first, which is neither audited nor
 alerted.
 
 ```sh
@@ -274,23 +269,91 @@ is audited as `host-cli`, and the import is alerted.
 
 ### Database
 
-Postgres 16, with a database and a role that only auth uses. As a superuser:
+hoie-database, with a database only auth uses. With the server's
+administrator password (`DATABASE_ADMIN_PASSWORD`), make it and give it a
+password of its own:
 
-```sql
-CREATE ROLE auth LOGIN PASSWORD '<generated>';
-CREATE DATABASE auth OWNER auth;
-REVOKE CONNECT ON DATABASE auth FROM PUBLIC;
+```sh
+DATABASE_PASSWORD="$(openssl rand -hex 24)" database create auth
 ```
 
-Then allow the role only from the network auth connects from, above any
-broader rule in `pg_hba.conf`, and reload with `SELECT pg_reload_conf();`:
+auth's `DATABASE_URL` is then `database://auth:<that password>@<host>:5454`.
+The server creates the schema at its first start. The database server is
+reachable only from the network auth runs on; no app's password opens the
+`auth` database, and the administrator's password is never in auth's
+environment. A dump of it (`database dump auth`) holds password hashes and
+what `AUTH_ENCRYPTION_KEY` encrypts: back it up encrypted, off the host.
 
-```
-host  auth  auth  <auth's subnet>  scram-sha-256
-host  auth  auth  all              reject
+### Moving from Postgres
+
+Images before the first on hoie-database kept the same data in Postgres.
+`scripts/migrate-from-postgres.ts` from this repository (Bun, after
+`bun install`) copies it, `SOURCE_POSTGRES_URL` the old `DATABASE_URL` and
+`TARGET_DATABASE_URL` the new one:
+
+```sh
+export SOURCE_POSTGRES_URL='postgres://auth:<password>@<host>:5432/auth'
+export TARGET_DATABASE_URL='database://auth:<password>@<host>:5454'
 ```
 
-No app's role can connect to the `auth` database.
+It copies in two phases, so the server is down only for the second: every
+table while the server still serves on Postgres, then, with every copy
+stopped, the rows written since. No copy runs on hoie-database before the
+second phase is done: two copies on two databases would each miss what the
+other wrote.
+
+1. Make the database (above).
+2. Create the schema with the new image's CLI, on the new `DATABASE_URL`
+   and the rest of the deployment's environment: `auth cli migrate`. Not the
+   server: it would make a signing key of its own.
+3. With the server still serving on Postgres, copy every table:
+
+   ```sh
+   bun scripts/migrate-from-postgres.ts live cutover.state
+   ```
+
+   It first checks that Postgres has each foreign key hoie-database has, and
+   that no row holds NULL in a column hoie-database requires (a Postgres made
+   by older code can allow one there), and refuses, writing nothing, naming
+   each column, if either fails. `sync` checks the same before it writes. It
+   reads Postgres in one read-only snapshot, writes every table, checks every
+   table holds the same rows on both sides, and only then writes
+   `cutover.state`: each row's key and the Postgres transaction that last
+   wrote it.
+4. Stop every copy of the server.
+5. Copy what changed since step 3, and check it:
+
+   ```sh
+   bun scripts/migrate-from-postgres.ts sync cutover.state
+   ```
+
+   It writes the rows Postgres added or changed, deletes the ones it
+   removed, then checks that every table holds the rows Postgres does and
+   that each row it wrote reads back the same. Its time grows with what
+   changed, so step 4 follows step 3 closely. Changes that wait on each
+   other, such as two accounts that swapped usernames, fail it, each row
+   named.
+6. Start the new image on the new `DATABASE_URL`. Sessions, refresh tokens,
+   passkeys, keys and secrets carry over, so nobody is signed out and apps
+   see the same signing keys.
+
+Each run exits 0 only when every table checks the same; 1 when one doesn't,
+or the sync couldn't apply a change; 2 when it couldn't start: its settings,
+a `cutover.state` that is missing or from another schema, or a Postgres
+whose tables don't match. After anything but 0, start the server on Postgres
+again if it was stopped, drop the `auth` database, and start over from
+step 1. `cutover.state` holds keys of rows, among them hashes of tokens: it
+is written readable by its owner only; delete it once the server runs on
+hoie-database.
+
+To keep the server stopped for the whole move instead, stop it (step 4)
+before step 3, and run `bun scripts/migrate-from-postgres.ts` in place of
+steps 3 and 5. It copies and checks every table, and can be run again if it
+stopped part way.
+
+Postgres is left as it was. To go back, start the previous image on the
+old `DATABASE_URL`; what was written since the move stays behind in
+hoie-database.
 
 ### Network
 

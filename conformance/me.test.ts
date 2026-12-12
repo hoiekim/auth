@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { col, Delete, hours, Insert, KeyRange, max, min, now, Query, seconds, Update } from "@hoie/database-client";
 import {
   backChannel,
   base32,
@@ -134,8 +135,8 @@ describe.skipIf(!enabled)("the self-service API", () => {
     });
 
     test.each([
-      ["idle-expired", { expiresIn: "-1 second" }],
-      ["past its absolute end", { endsIn: "-1 second" }],
+      ["idle-expired", { expiresIn: -1 }],
+      ["past its absolute end", { endsIn: -1 }],
     ])("a session %s is 401", async (_, s) => {
       const { browser } = await signedIn("expired", {}, s);
       await expectError(await browser.api("GET", "/v1/me"), 401, "unauthorized", "Sign in first.");
@@ -144,7 +145,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     test("an ended session is 401", async () => {
       const { browser } = await signedIn("ended");
       expect((await browser.api("GET", "/v1/me")).status).toBe(200);
-      await stack.db`DELETE FROM sessions WHERE id = ${browser.sessionId}`;
+      await stack.db.delete(Delete.from("sessions").key([browser.sessionId!]));
       await expectError(await browser.api("GET", "/v1/me"), 401, "unauthorized", "Sign in first.");
     });
 
@@ -294,7 +295,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
 
       test("a passkey counts as a second factor the session must have used", async () => {
         const { user, browser } = await signedIn("pkonly");
-        await stack.db`INSERT INTO passkeys (id, user_id, credential_id, public_key, name) VALUES (${newId("pk")}, ${user.id}, ${randomBytes(16)}, ${Buffer.from([0xa0])}, 'Key')`;
+        await stack.db.insert(Insert.into("passkeys").set("id", newId("pk")).set("user_id", user.id).set("credential_id", randomBytes(16)).set("public_key", Buffer.from([0xa0])).set("name", "Key"));
         await expectError(await browser.api("POST", "/v1/me/recovery-codes"), 403, "reauth_required", "Sign in again with your second factor to make this change.");
       });
 
@@ -380,7 +381,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       test("an escaped lone surrogate is read, and stored as U+FFFD", async () => {
         const { user, browser } = await signedIn("lone");
         expect((await raw(browser, '{"name":"Lone \\ud800 one"}', "application/json")).status).toBe(200);
-        const [row] = await stack.db`SELECT name FROM users WHERE id = ${user.id}`;
+        const row = (await stack.row(Query.table("users").key([user.id]).columns(["name"])))!;
         expect(row.name).toBe("Lone \uFFFD one");
       });
 
@@ -417,7 +418,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     test("shows the profile, the pending address, the factors, the admin flag and whether deletion is allowed", async () => {
       const { user, browser } = await signedIn("profile", { name: "Alice Example" });
       const body = await me(browser);
-      const [row] = await stack.db`SELECT created_at FROM users WHERE id = ${user.id}`;
+      const row = (await stack.row(Query.table("users").key([user.id]).columns(["created_at"])))!;
       expect(body).toEqual({
         id: user.id,
         username: user.username,
@@ -440,9 +441,9 @@ describe.skipIf(!enabled)("the self-service API", () => {
     test("counts the factors: TOTP, passkeys, and unused recovery codes only", async () => {
       const { user, browser } = await signedIn("factors", { totp: true, recoveryCodes: 4 }, { amr: ["pwd", "otp", "mfa"] });
       for (let i = 0; i < 2; i++) {
-        await stack.db`INSERT INTO passkeys (id, user_id, credential_id, public_key, name) VALUES (${newId("pk")}, ${user.id}, ${randomBytes(16)}, ${Buffer.from([0xa0])}, 'Key')`;
+        await stack.db.insert(Insert.into("passkeys").set("id", newId("pk")).set("user_id", user.id).set("credential_id", randomBytes(16)).set("public_key", Buffer.from([0xa0])).set("name", "Key"));
       }
-      await stack.db`UPDATE recovery_codes SET used_at = now() WHERE code_hash = ${sha256(user.recoveryCodes[0]!.replace(/-/g, ""))}`;
+      await stack.db.update(Update.table("recovery_codes").key([user.id, sha256(user.recoveryCodes[0]!.replace(/-/g, ""))]).set("used_at", now()));
       expect((await me(browser)).mfa).toEqual({ totp: true, passkeys: 2, recovery_codes: 3 });
     });
 
@@ -468,9 +469,9 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const { user, browser } = await signedIn("pending");
       expect((await browser.api("PATCH", "/v1/me", { email: `${user.username}-new@example.com` })).status).toBe(200);
       expect((await me(browser)).email_pending).toBe(`${user.username}-new@example.com`);
-      await stack.db`UPDATE one_time_tokens SET expires_at = now() - interval '1 second' WHERE user_id = ${user.id}`;
+      await stack.db.update(Update.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])).set("expires_at", now().sub(seconds(1))));
       expect((await me(browser)).email_pending).toBeNull();
-      await stack.db`UPDATE one_time_tokens SET expires_at = now() + interval '1 hour', used_at = now() WHERE user_id = ${user.id}`;
+      await stack.db.update(Update.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])).set("expires_at", now().add(hours(1))).set("used_at", now()));
       expect((await me(browser)).email_pending).toBeNull();
     });
   });
@@ -485,7 +486,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         expect(body.name).toBe("Zoë 李 Example");
         expect(body.email_pending).toBeNull();
         expect(body.mfa).toEqual({ totp: false, passkeys: 0, recovery_codes: 0 });
-        const [row] = await stack.db`SELECT name FROM users WHERE id = ${user.id}`;
+        const row = (await stack.row(Query.table("users").key([user.id]).columns(["name"])))!;
         expect(row.name).toBe("Zoë 李 Example");
         const audit = await auditOf(user.id, "user.update");
         expect(audit).toHaveLength(1);
@@ -519,7 +520,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       ])("refuses %s", async (_, value) => {
         const { user, browser } = await signedIn("name-bad");
         await expectError(await browser.api("PATCH", "/v1/me", { name: value }), 400, "invalid_request", "A name is at most 200 characters, with no control characters.");
-        const [row] = await stack.db`SELECT name FROM users WHERE id = ${user.id}`;
+        const row = (await stack.row(Query.table("users").key([user.id]).columns(["name"])))!;
         expect(row.name).toBe(user.name);
         expect(await auditOf(user.id)).toEqual([]);
       });
@@ -587,9 +588,14 @@ describe.skipIf(!enabled)("the self-service API", () => {
         const notice = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: your email address is changing");
         expect(notice.text.trimEnd()).toBe(noticeText(user.username, "your email address is changing", "A confirmation link went to the new address."));
 
-        const [row] = await stack.db`SELECT email FROM users WHERE id = ${user.id}`;
+        const row = (await stack.row(Query.table("users").key([user.id]).columns(["email"])))!;
         expect(row.email).toBe(user.email);
-        const tokens = await stack.db`SELECT email, purpose, expires_at > now() + interval '23 hours' AS long FROM one_time_tokens WHERE user_id = ${user.id}`;
+        const tokens = await stack.rows(
+          Query.table("one_time_tokens")
+            .index("one_time_tokens_user", KeyRange.eq([user.id]))
+            .columns(["email", "purpose"])
+            .select("long", col("expires_at").gt(now().add(hours(23)))),
+        );
         expect(tokens).toEqual([{ email: next, purpose: "verify_email", long: true }]);
         const audit = await auditOf(user.id, "email.change");
         expect(audit).toHaveLength(1);
@@ -613,7 +619,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         await browser.api("PATCH", "/v1/me", { email: second });
         const secondMail = await stack.smtp.waitFor(second, (m) => m.subject === "Confirm your email address");
         expect((await me(browser)).email_pending).toBe(second);
-        const tokens: { token_hash: Buffer; email: string }[] = await stack.db`SELECT token_hash, email FROM one_time_tokens WHERE user_id = ${user.id}`;
+        const tokens = (await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])).columns(["token_hash", "email"]))) as { token_hash: Buffer; email: string }[];
         expect(tokens.map((t) => t.email)).toEqual([second]);
         expect(Buffer.from(tokens[0]!.token_hash).equals(sha256(linkIn(secondMail).searchParams.get("token")!))).toBe(true);
         expect(Buffer.from(tokens[0]!.token_hash).equals(sha256(linkIn(firstMail).searchParams.get("token")!))).toBe(false);
@@ -635,7 +641,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: your email address is changing");
         expect(stack.smtp.to(taken).filter((m) => m.subject === "Confirm your email address")).toEqual([]);
         expect(stack.smtp.to(other.email!)).toEqual([]);
-        const [row] = await stack.db`SELECT email FROM users WHERE id = ${other.id}`;
+        const row = (await stack.row(Query.table("users").key([other.id]).columns(["email"])))!;
         expect(row.email).toBe(other.email);
         expect(await auditOf(user.id, "email.change")).toHaveLength(1);
       });
@@ -645,7 +651,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         const res = await browser.api("PATCH", "/v1/me", { email: user.email!.toUpperCase() });
         expect(res.status).toBe(200);
         expect(((await res.json()) as any).email_pending).toBeNull();
-        expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE user_id = ${user.id}`).toHaveLength(0);
+        expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])))).toHaveLength(0);
         expect(await auditOf(user.id)).toEqual([]);
         // A real change afterwards: its notice is the only one.
         await browser.api("PATCH", "/v1/me", { email: `${user.username}-x@example.com` });
@@ -697,7 +703,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       for (const authAge of [0, 3600]) {
         const { user, browser } = await signedIn("nodelete", {}, { authAge });
         await expectError(await browser.api("DELETE", "/v1/me"), 403, "forbidden", "This deployment doesn't let people delete their own accounts.");
-        expect(await stack.db`SELECT 1 FROM users WHERE id = ${user.id}`).toHaveLength(1);
+        expect(await stack.rows(Query.table("users").key([user.id]))).toHaveLength(1);
       }
     });
 
@@ -732,7 +738,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         await del.user({ username: uname("bot"), kind: "bot", ownerId: u.id });
         const b = await del.session(u);
         await expectError(await b.api("DELETE", "/v1/me"), 409, "conflict", "This user owns bot users; delete them or give them another owner first.");
-        expect(await del.db`SELECT 1 FROM users WHERE id = ${u.id}`).toHaveLength(1);
+        expect(await del.rows(Query.table("users").key([u.id]))).toHaveLength(1);
       });
 
       test("erases the account, clears the cookie, tells every service with an events_url, and is audited", async () => {
@@ -743,8 +749,8 @@ describe.skipIf(!enabled)("the self-service API", () => {
         expect(res.status).toBe(204);
         expect(await res.text()).toBe("");
         expect(res.headers.getSetCookie()).toContain(CLEARED_COOKIE);
-        expect(await del.db`SELECT 1 FROM users WHERE id = ${u.id}`).toHaveLength(0);
-        expect(await del.db`SELECT 1 FROM sessions WHERE user_id = ${u.id}`).toHaveLength(0);
+        expect(await del.rows(Query.table("users").key([u.id]))).toHaveLength(0);
+        expect(await del.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([u.id])))).toHaveLength(0);
         await expectError(await other.api("GET", "/v1/me"), 401, "unauthorized", "Sign in first.");
         for (const service of ["wiki", "tasks", "mailbox"]) {
           const e = await del.http.waitForEvent(service, "user.deleted", (x) => x.payload.sub === u.id);
@@ -780,7 +786,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     ])("current %s is 403 and counts as a failure", async (_, body) => {
       const { user, browser } = await signedIn("pw-cur");
       await expectError(await browser.api("POST", "/v1/me/password", { new: "a brand new passphrase", ...body }), 403, "forbidden", "The current password is wrong.");
-      const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await stack.row(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(await Bun.password.verify(PASSWORD, row.password_hash)).toBe(true);
       expect(await auditOf(user.id, "password.change")).toEqual([]);
     });
@@ -834,7 +840,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     ])("refuses %s", async (_, value, message) => {
       const { user, browser } = await signedIn("pw-policy", { password: null });
       await expectError(await browser.api("POST", "/v1/me/password", { new: value }), 400, "invalid_request", message);
-      const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await stack.row(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(row.password_hash).toBeNull();
     });
 
@@ -859,7 +865,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     ])("takes %s", async (_, value) => {
       const { user, browser } = await signedIn("pw-ok", { password: null });
       expect((await browser.api("POST", "/v1/me/password", { new: value })).status).toBe(204);
-      const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await stack.row(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(await Bun.password.verify(value, row.password_hash)).toBe(true);
     });
 
@@ -872,7 +878,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       expect(res.headers.getSetCookie()).toEqual([]);
       expect((await browser.api("GET", "/v1/me")).status).toBe(200);
       await expectError(await other.api("GET", "/v1/me"), 401, "unauthorized", "Sign in first.");
-      const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await stack.row(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(row.password_hash).toStartWith("$argon2id$v=19$m=19456,t=2,p=1$");
       expect(await Bun.password.verify("a brand new passphrase", row.password_hash)).toBe(true);
       const mail = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: password changed");
@@ -895,7 +901,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     test("an account without a password sets one, whatever current says", async () => {
       const { user, browser } = await signedIn("pw-none", { password: null });
       expect((await browser.api("POST", "/v1/me/password", { current: "s3cret-pw", new: "a first passphrase" })).status).toBe(204);
-      const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${user.id}`;
+      const row = (await stack.row(Query.table("users").key([user.id]).columns(["password_hash"])))!;
       expect(await Bun.password.verify("a first passphrase", row.password_hash)).toBe(true);
     });
   });
@@ -920,7 +926,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       expect(opened.v).toEqual({ u: user.id, s: s.secret.toLowerCase() });
       expect(opened.exp).toBeGreaterThan(Date.now() + 14 * 60 * 1000);
       expect(opened.exp).toBeLessThanOrEqual(Date.now() + 15 * 60 * 1000);
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(0);
       expect((await start(browser)).secret).not.toBe(s.secret);
     });
 
@@ -941,14 +947,14 @@ describe.skipIf(!enabled)("the self-service API", () => {
       for (const c of body.recovery_codes) expect(c).toMatch(RECOVERY_CODE);
       expect(new Set(body.recovery_codes).size).toBe(10);
 
-      const [session] = await stack.db`SELECT id, amr, token_hash FROM sessions WHERE user_id = ${user.id}`;
+      const session = (await stack.row(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])).columns(["id", "amr", "token_hash"])))!;
       expect(session.id).toBe(browser.sessionId);
       expect(session.amr).toEqual(["pwd", "otp", "mfa"]);
       expect(Buffer.from(session.token_hash).equals(sha256(m![1]!))).toBe(true);
-      const [row] = await stack.db`SELECT secret_enc, last_step FROM totp WHERE user_id = ${user.id}`;
+      const row = (await stack.row(Query.table("totp").key([user.id]).columns(["secret_enc", "last_step"])))!;
       expect(stack.crypt.decrypt(row.secret_enc, user.id).equals(fromBase32(s.secret))).toBe(true);
       expect(Number(row.last_step)).toBeGreaterThanOrEqual(Math.floor(Date.now() / 30000) - 1);
-      const codes: { code_hash: Buffer }[] = await stack.db`SELECT code_hash FROM recovery_codes WHERE user_id = ${user.id} AND used_at IS NULL`;
+      const codes = (await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([user.id])).filter(col("used_at").isNull()).columns(["code_hash"]))) as { code_hash: Buffer }[];
       expect(codes.map((c) => Buffer.from(c.code_hash).toString("hex")).sort()).toEqual(body.recovery_codes.map((c) => sha256(c.replace(/-/g, "")).toString("hex")).sort());
 
       // The old cookie is gone; the new one carries the second factor.
@@ -971,26 +977,26 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const res = await browser.api("POST", "/v1/me/totp", { enrollment: s.enrollment, code: totp(fromBase32(s.secret)) });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({ recovery_codes: null });
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${user.id}`).toHaveLength(3);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([user.id])))).toHaveLength(3);
     });
 
     test("with every recovery code used, ten new ones replace them", async () => {
       const { user, browser } = await signedIn("totp-used", { recoveryCodes: 2 });
-      await stack.db`UPDATE recovery_codes SET used_at = now() WHERE user_id = ${user.id}`;
+      await stack.db.update(Update.table("recovery_codes").range(KeyRange.eq([user.id])).set("used_at", now()));
       const s = await start(browser);
       const body = (await (await browser.api("POST", "/v1/me/totp", { enrollment: s.enrollment, code: totp(fromBase32(s.secret)) })).json()) as any;
       expect(body.recovery_codes).toHaveLength(10);
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${user.id}`).toHaveLength(10);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([user.id])))).toHaveLength(10);
     });
 
     test("an amr that already had the factors keeps each once", async () => {
       const { user, browser } = await signedIn("totp-again", { totp: true }, { amr: ["pwd", "otp", "mfa"] });
       const s = await start(browser);
       expect((await browser.api("POST", "/v1/me/totp", { enrollment: s.enrollment, code: ` ${totp(fromBase32(s.secret))} ` })).status).toBe(200);
-      const [session] = await stack.db`SELECT amr FROM sessions WHERE id = ${browser.sessionId}`;
+      const session = (await stack.row(Query.table("sessions").key([browser.sessionId!]).columns(["amr"])))!;
       expect(session.amr).toEqual(["pwd", "otp", "mfa"]);
       // Enrolling again replaces the secret.
-      const [row] = await stack.db`SELECT secret_enc FROM totp WHERE user_id = ${user.id}`;
+      const row = (await stack.row(Query.table("totp").key([user.id]).columns(["secret_enc"])))!;
       expect(stack.crypt.decrypt(row.secret_enc, user.id).equals(fromBase32(s.secret))).toBe(true);
     });
 
@@ -1047,7 +1053,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       expect(res.headers.getSetCookie()).toEqual([]);
       await expectError(res, 400, "invalid_request", REFUSED);
       expect(browser.cookies.get("__Host-auth")).toBe(token);
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(0);
       expect(await auditOf(user.id, "totp.enroll")).toEqual([]);
     });
 
@@ -1067,7 +1073,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const secret = randomBytes(20);
       const enrollment = stack.crypt.seal("totp-enrol", { u: other.id, s: base32(secret) }, 60);
       await expectError(await browser.api("POST", "/v1/me/totp", { enrollment, code: totp(secret) }), 400, "invalid_request", REFUSED);
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${other.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("totp").key([other.id]))).toHaveLength(0);
     });
 
     test("another user's real enrolment is refused", async () => {
@@ -1089,7 +1095,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const res = await browser.api("POST", "/v1/me/totp", { code: "123456" });
       expect(res.status).toBe(200);
       expect(Object.keys((await res.json()) as object).sort()).toEqual(["enrollment", "otpauth_uri", "secret"]);
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(0);
     });
   });
 
@@ -1099,8 +1105,8 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const res = await browser.api("DELETE", "/v1/me/totp");
       expect(res.status).toBe(204);
       expect(await res.text()).toBe("");
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(0);
-      expect(await stack.db`SELECT 1 FROM recovery_codes WHERE user_id = ${user.id}`).toHaveLength(2);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(0);
+      expect(await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([user.id])))).toHaveLength(2);
       const audit = await auditOf(user.id, "totp.remove");
       expect(audit).toHaveLength(1);
       expect(audit[0]).toMatchObject({ actor: user.id, ip: browser.ip, detail: {} });
@@ -1125,7 +1131,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       expect(body.codes).toHaveLength(10);
       for (const c of body.codes) expect(c).toMatch(RECOVERY_CODE);
       expect(new Set(body.codes).size).toBe(10);
-      const rows: { code_hash: Buffer; used_at: Date | null }[] = await stack.db`SELECT code_hash, used_at FROM recovery_codes WHERE user_id = ${user.id}`;
+      const rows = (await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([user.id])).columns(["code_hash", "used_at"]))) as { code_hash: Buffer; used_at: Date | null }[];
       expect(rows.map((r) => Buffer.from(r.code_hash).toString("hex")).sort()).toEqual(body.codes.map((c) => sha256(c.replace(/-/g, "")).toString("hex")).sort());
       expect(rows.every((r) => r.used_at === null)).toBe(true);
       for (const old of user.recoveryCodes) expect(rows.some((r) => Buffer.from(r.code_hash).equals(sha256(old.replace(/-/g, ""))))).toBe(false);
@@ -1151,8 +1157,8 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const user = await person("devices", { access: { tasks: "user" } });
       const b1 = await stack.session(user, { ip: "192.0.2.10", userAgent: "Agent One" });
       const b2 = await stack.session(user, { ip: "2001:db8::1", userAgent: null, amr: ["pwd", "otp", "mfa"] });
-      await stack.session(user, { expiresIn: "-1 second" });
-      await stack.session(user, { endsIn: "-1 second" });
+      await stack.session(user, { expiresIn: -1 });
+      await stack.session(user, { endsIn: -1 });
       await stack.session(await person("stranger"));
       const { tokens } = await signInTo(stack, b1, "tasks-ios");
       const family = decodeJwt(tokens.access_token).claims.sid as string;
@@ -1160,15 +1166,20 @@ describe.skipIf(!enabled)("the self-service API", () => {
       await signInTo(stack, b1, "tasks");
       // A revoked family isn't listed.
       const revoked = await signInTo(stack, b2, "tasks-ios");
-      await stack.db`UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = ${decodeJwt(revoked.tokens.access_token).claims.sid}`;
-      await stack.db`UPDATE sessions SET last_seen_at = now() - interval '30 seconds' WHERE id = ${b2.sessionId}`;
+      await stack.db.update(Update.table("refresh_tokens").index("refresh_tokens_family", KeyRange.eq([decodeJwt(revoked.tokens.access_token).claims.sid as string])).set("revoked_at", now()));
+      await stack.db.update(Update.table("sessions").key([b2.sessionId!]).set("last_seen_at", now().sub(seconds(30))));
 
       const res = await b1.api("GET", "/v1/me/sessions");
       expect(res.status).toBe(200);
       const body = (await res.json()) as { items: any[]; next: null };
-      const [s1] = await stack.db`SELECT created_at, last_seen_at FROM sessions WHERE id = ${b1.sessionId}`;
-      const [s2] = await stack.db`SELECT created_at, last_seen_at FROM sessions WHERE id = ${b2.sessionId}`;
-      const [f] = await stack.db`SELECT min(created_at) AS created_at, max(created_at) AS last_seen_at FROM refresh_tokens WHERE family_id = ${family}`;
+      const s1 = (await stack.row(Query.table("sessions").key([b1.sessionId!]).columns(["created_at", "last_seen_at"])))!;
+      const s2 = (await stack.row(Query.table("sessions").key([b2.sessionId!]).columns(["created_at", "last_seen_at"])))!;
+      const f = (await stack.row(
+        Query.table("refresh_tokens")
+          .index("refresh_tokens_family", KeyRange.eq([family]))
+          .select("created_at", min(col("created_at")))
+          .select("last_seen_at", max(col("created_at"))),
+      ))!;
       expect(body).toEqual({
         items: [
           { id: b1.sessionId, current: true, created_at: s1.created_at.toISOString(), last_seen_at: s1.last_seen_at.toISOString(), ip: "192.0.2.10", user_agent: "Agent One", amr: ["pwd"], client: null },
@@ -1209,7 +1220,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const res = await browser.api("DELETE", `/v1/me/sessions/${id}`);
       expect(res.status).toBe(204);
       expect(res.headers.getSetCookie()).toEqual([CLEARED_COOKIE]);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").key([id]))).toHaveLength(0);
       expect(await auditOf(user.id, "session.end")).toHaveLength(1);
     });
 
@@ -1255,7 +1266,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const res = await browser.api("DELETE", "/v1/me/sessions");
       expect(res.status).toBe(204);
       expect(res.headers.getSetCookie()).toEqual([CLEARED_COOKIE]);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])))).toHaveLength(0);
       await expectError(await other.api("GET", "/v1/me"), 401, "unauthorized", "Sign in first.");
       const refresh = await backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token!, client_id: "tasks-ios" });
       expect(refresh.status).toBe(400);
@@ -1305,7 +1316,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       expect(res.status).toBe(201);
       const body = (await res.json()) as Record<string, any>;
       const secret = body[k.field] as string;
-      const [row] = await stack.db`SELECT id, created_at, secret_hash, expires_at FROM credentials WHERE user_id = ${user.id}`;
+      const row = (await stack.row(Query.table("credentials").index("credentials_user", KeyRange.eq([user.id])).columns(["id", "created_at", "secret_hash", "expires_at"])))!;
       expect(body).toEqual({
         id: row.id,
         name: "Phone",
@@ -1374,7 +1385,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         await expectError(await browser.api("DELETE", `${k.path}/${id}`), 404, "not_found", `No such ${k.singular}.`);
       }
       await expectError(await owner.browser.api("DELETE", `${k.path}/${theirs.id}`), 404, "not_found", `No such ${k.singular}.`);
-      expect(await stack.db`SELECT 1 FROM credentials WHERE user_id = ${owner.user.id} AND revoked_at IS NULL`).toHaveLength(2);
+      expect(await stack.rows(Query.table("credentials").index("credentials_user", KeyRange.eq([owner.user.id])).filter(col("revoked_at").isNull()))).toHaveLength(2);
       expect(await auditOf(user.id)).toEqual([]);
     });
 
@@ -1408,7 +1419,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
     ])("scopes %s is 400", async (_, scopes) => {
       const { user, browser } = await signedIn("scopes", { access });
       await expectError(await browser.api("POST", k.path, good({ scopes })), 400, "invalid_request", scopesError);
-      expect(await stack.db`SELECT 1 FROM credentials WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").index("credentials_user", KeyRange.eq([user.id])))).toHaveLength(0);
     });
 
     test("duplicate scopes collapse, in their first order", async () => {
@@ -1460,11 +1471,11 @@ describe.skipIf(!enabled)("the self-service API", () => {
 
     test("100 live is the most: the next is 409; a revoked one doesn't count", async () => {
       const { user, browser } = await signedIn("full", { access });
-      await stack.db`
-        INSERT INTO credentials (id, user_id, kind, service, scopes, name, secret_hash, revoked_at)
-        SELECT ${k.prefix} || '_' || substr(md5(random()::text || i::text), 1, 26), ${user.id}, ${k.kind}, ${k.service}, ARRAY[${k.scopes[0]}]::text[], 'seed ' || i,
-               sha256((${user.id} || ':' || i)::bytea), CASE WHEN i = 100 THEN now() ELSE NULL END
-        FROM generate_series(1, 100) AS i`;
+      let seed = Insert.into("credentials").columns(["id", "user_id", "kind", "service", "scopes", "name", "secret_hash", "revoked_at"]);
+      for (let i = 1; i <= 100; i++) {
+        seed = seed.values([`${k.prefix}_${randomBytes(13).toString("hex")}`, user.id, k.kind, k.service, [k.scopes[0]], `seed ${i}`, sha256(`${user.id}:${i}`), i === 100 ? now() : null]);
+      }
+      await stack.db.insert(seed);
       const ok = await browser.api("POST", k.path, good());
       expect(ok.status).toBe(201);
       await expectError(await browser.api("POST", k.path, good()), 409, "conflict", `You have 100 ${k.plural}; revoke one first.`);
@@ -1476,7 +1487,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       const a = (await (await browser.api("POST", k.path, good({ name: "A" }))).json()) as any;
       const b = (await (await browser.api("POST", k.path, good({ name: "B" }))).json()) as any;
       await backChannel(stack, "/oauth/introspect", { token: b[k.field] }, stack.basic(k.service));
-      const [used] = await stack.db`SELECT last_used_at FROM credentials WHERE id = ${b.id}`;
+      const used = (await stack.row(Query.table("credentials").key([b.id]).columns(["last_used_at"])))!;
       expect(used.last_used_at).not.toBeNull();
       const list = (await (await browser.api("GET", k.path)).json()) as { items: any[] };
       expect(list.items.map((i) => [i.id, i.name, i.last_used_at])).toEqual([
@@ -1497,7 +1508,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         const res = await browser.api("POST", k.path, good({ expires_at: value }));
         expect(res.status).toBe(201);
         expect(((await res.json()) as any).expires_at).toBe(saved);
-        const [row] = await stack.db`SELECT expires_at FROM credentials WHERE user_id = ${user.id}`;
+        const row = (await stack.row(Query.table("credentials").index("credentials_user", KeyRange.eq([user.id])).columns(["expires_at"])))!;
         expect(row.expires_at.toISOString()).toBe(saved);
       });
 
@@ -1539,7 +1550,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
       test("an expired key no longer answers introspection, and is still listed", async () => {
         const { browser } = await signedIn("expired", { access });
         const body = (await (await browser.api("POST", k.path, good({ expires_at: "2030-01-01T00:00:00Z" }))).json()) as any;
-        await stack.db`UPDATE credentials SET expires_at = now() - interval '1 second' WHERE id = ${body.id}`;
+        await stack.db.update(Update.table("credentials").key([body.id]).set("expires_at", now().sub(seconds(1))));
         expect(await (await backChannel(stack, "/oauth/introspect", { token: body.key }, stack.basic("tasks"))).json()).toEqual({ active: false });
         expect(((await (await browser.api("GET", k.path)).json()) as any).items.map((i: any) => i.id)).toEqual([body.id]);
       });
@@ -1549,7 +1560,7 @@ describe.skipIf(!enabled)("the self-service API", () => {
         const res = await browser.api("POST", k.path, good({ expires_at: value }));
         expect(res.status).toBe(201);
         expect("expires_at" in ((await res.json()) as object)).toBe(false);
-        const [row] = await stack.db`SELECT expires_at FROM credentials WHERE user_id = ${user.id}`;
+        const row = (await stack.row(Query.table("credentials").index("credentials_user", KeyRange.eq([user.id])).columns(["expires_at"])))!;
         expect(row.expires_at).toBeNull();
       });
     }
@@ -1594,11 +1605,11 @@ describe.skipIf(!enabled)("the self-service API", () => {
   describe("GET /v1/me/access", () => {
     test("lists each role with its service's credential scopes, by service", async () => {
       const { user, browser } = await signedIn("access", { access: { wiki: "member", tasks: "user", mailbox: "admin" } });
-      await stack.db`INSERT INTO access (user_id, service, role, granted_by) VALUES (${user.id}, 'gone', 'member', ${user.id})`;
+      await stack.db.insert(Insert.into("access").set("user_id", user.id).set("service", "gone").set("role", "member").set("granted_by", user.id));
       const res = await browser.api("GET", "/v1/me/access");
       expect(res.status).toBe(200);
-      const rows = await stack.db`SELECT service, granted_at FROM access WHERE user_id = ${user.id} ORDER BY service`;
-      const at = Object.fromEntries((rows as any[]).map((r) => [r.service, r.granted_at.toISOString()]));
+      const rows = await stack.rows(Query.table("access").range(KeyRange.eq([user.id])).columns(["service", "granted_at"]));
+      const at = Object.fromEntries(rows.map((r) => [r.service, r.granted_at.toISOString()]));
       expect(await res.json()).toEqual({
         items: [
           { service: "gone", role: "member", granted_by: user.id, granted_at: at.gone, app_password_scopes: [], api_key_scopes: [] },

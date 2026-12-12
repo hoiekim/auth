@@ -2,6 +2,8 @@
 //! sends its id and secret with HTTP Basic (client_secret_basic); a public
 //! client names itself in the form and proves nothing but PKCE.
 
+use hoie_database_client::{col, now, scalar, val, Insert, KeyRange, Query, Update};
+
 use crate::app::App;
 use crate::crypto::{random_token, sha256};
 use crate::db::Q;
@@ -32,8 +34,7 @@ pub async fn check_client_secret(q: Q<'_>, client_id: &str, secret: &str) -> Res
     if secret.is_empty() || utf16_len(secret) > 512 {
         return Ok(false);
     }
-    let rows = q.query("SELECT 1 FROM client_secrets WHERE client_id = $1 AND secret_hash = $2 AND revoked_at IS NULL", &[&client_id, &sha256(secret.as_bytes())]).await?;
-    Ok(rows.len() == 1)
+    q.exists(Query::table("client_secrets").key([val(client_id), val(sha256(secret.as_bytes()))]).filter(col("revoked_at").is_null())).await
 }
 
 /// The calling client. A confidential client must use Basic; a client secret
@@ -64,32 +65,20 @@ pub async fn authenticate_client(app: &App, req: &Request, form: Option<&Params>
 /// caller's transaction, with the change's audit row.
 pub async fn rotate_client_secret(q: Q<'_>, client_id: &str) -> Result<String> {
     let secret = random_token();
-    q.execute(
-        "UPDATE client_secrets SET revoked_at = now()
-         WHERE client_id = $1 AND revoked_at IS NULL
-           AND secret_hash <> ALL (SELECT secret_hash FROM client_secrets
-                                   WHERE client_id = $1 AND revoked_at IS NULL
-                                   ORDER BY created_at DESC LIMIT 1)",
-        &[&client_id],
-    )
-    .await?;
-    q.execute("INSERT INTO client_secrets (client_id, secret_hash) VALUES ($1, $2)", &[&client_id, &sha256(secret.as_bytes())]).await?;
+    retire_old_client_secrets(q, client_id).await?;
+    q.insert(Insert::into("client_secrets").set("client_id", client_id).set("secret_hash", sha256(secret.as_bytes()))).await?;
     Ok(secret)
+}
+
+/// The live secrets of a client.
+fn live_secrets(client_id: &str) -> Query {
+    Query::table("client_secrets").range(KeyRange::eq([client_id])).filter(col("revoked_at").is_null())
 }
 
 /// Ends a rotation: every secret but the newest stops working. Runs in the
 /// caller's transaction.
 pub async fn retire_old_client_secrets(q: Q<'_>, client_id: &str) -> Result<i64> {
-    let rows = q
-        .query(
-            "UPDATE client_secrets SET revoked_at = now()
-             WHERE client_id = $1 AND revoked_at IS NULL
-               AND secret_hash <> ALL (SELECT secret_hash FROM client_secrets
-                                       WHERE client_id = $1 AND revoked_at IS NULL
-                                       ORDER BY created_at DESC LIMIT 1)
-             RETURNING 1",
-            &[&client_id],
-        )
-        .await?;
-    Ok(rows.len() as i64)
+    let newest = live_secrets(client_id).order_by(col("created_at").desc()).limit(1).columns(["secret_hash"]);
+    let retired = q.update(Update::rows(live_secrets(client_id).filter(col("secret_hash").is_distinct_from(scalar(newest)))).set("revoked_at", now())).await?;
+    Ok(retired.affected() as i64)
 }

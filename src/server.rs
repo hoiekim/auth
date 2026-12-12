@@ -140,7 +140,8 @@ pub async fn handle(app: &App, router: &Router, req: Request, ip: Option<String>
                 let allowed: Vec<&str> = route.methods.iter().map(|(m, _)| *m).collect();
                 error_response(405, "method_not_allowed", &format!("Use {}.", allowed.join(" or ")), &[("Allow".to_string(), allowed.join(", "))])
             }
-            // Postgres's text can't hold one, and every list's filters reach it.
+            // Refused since the data lived in Postgres, whose text can't hold
+            // one, and every list's filters reach it: the API keeps answering so.
             Some(_) if req.path().starts_with("/v1/") && req.url.query_pairs().any(|(k, v)| k.contains('\0') || v.contains('\0')) => {
                 error_response(400, "invalid_request", "No query parameter may hold a NUL character.", &[])
             }

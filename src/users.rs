@@ -2,13 +2,13 @@
 //! that a service may use as a DNS label or an address.
 
 use chrono::{DateTime, Utc};
+use hoie_database_client::{now, Delete, Insert, KeyRange, Query, Row, Update};
 use serde_json::{json, Value};
-use tokio_postgres::Row;
 
 use crate::app::App;
 use crate::audit::{audit, Audit};
 use crate::crypto::new_id;
-use crate::db::Q;
+use crate::db::{time, Columns, Q};
 use crate::error::{bail, http, Result};
 use crate::events::emit_all;
 use crate::mail::is_email_address;
@@ -40,23 +40,23 @@ pub struct UserRow {
     pub created_at: DateTime<Utc>,
 }
 
-/// The columns a `UserRow` reads, for a SELECT: named one by one, so a column
-/// a later migration adds changes no prepared statement's result.
-pub const USER_COLUMNS: &str = "id, username, name, email, email_verified_at, kind, owner_id, password_hash, disabled_at, created_at";
+/// The columns a `UserRow` reads: named one by one, so a column the schema
+/// later adds is not read for nothing.
+pub const USER_COLUMNS: [&str; 10] = ["id", "username", "name", "email", "email_verified_at", "kind", "owner_id", "password_hash", "disabled_at", "created_at"];
 
 impl UserRow {
     pub fn from_row(r: &Row) -> Result<UserRow> {
         Ok(UserRow {
-            id: r.try_get("id")?,
-            username: r.try_get("username")?,
-            name: r.try_get("name")?,
-            email: r.try_get("email")?,
-            email_verified_at: r.try_get("email_verified_at")?,
-            kind: r.try_get("kind")?,
-            owner_id: r.try_get("owner_id")?,
-            password_hash: r.try_get("password_hash")?,
-            disabled_at: r.try_get("disabled_at")?,
-            created_at: r.try_get("created_at")?,
+            id: r.text("id")?,
+            username: r.text("username")?,
+            name: r.text("name")?,
+            email: r.opt_text("email")?,
+            email_verified_at: r.opt_time("email_verified_at")?,
+            kind: r.text("kind")?,
+            owner_id: r.opt_text("owner_id")?,
+            password_hash: r.opt_text("password_hash")?,
+            disabled_at: r.opt_time("disabled_at")?,
+            created_at: r.time("created_at")?,
         })
     }
 
@@ -102,7 +102,7 @@ pub fn check_email(value: Option<&Value>) -> Result<String> {
 }
 
 pub async fn find_user(q: Q<'_>, id: &str) -> Result<Option<UserRow>> {
-    match q.first(&format!("SELECT {USER_COLUMNS} FROM users WHERE id = $1"), &[&id]).await? {
+    match q.first(Query::table("users").key([id]).columns(USER_COLUMNS)).await? {
         Some(r) => Ok(Some(UserRow::from_row(&r)?)),
         None => Ok(None),
     }
@@ -111,14 +111,14 @@ pub async fn find_user(q: Q<'_>, id: &str) -> Result<Option<UserRow>> {
 /// By username, or by email ignoring case, as typed into a sign-in form.
 pub async fn find_user_by_login(q: Q<'_>, login: &str) -> Result<Option<UserRow>> {
     let value = js_trim(login);
-    // No username or address holds a NUL, and Postgres's text can't.
+    // No username or address holds a NUL.
     if value.is_empty() || utf16_len(value) > 254 || value.contains('\0') {
         return Ok(None);
     }
     let row = if value.contains('@') {
-        q.first(&format!("SELECT {USER_COLUMNS} FROM users WHERE lower(email) = lower($1)"), &[&value]).await?
+        q.first(Query::table("users").index("users_email", KeyRange::eq([hoie_database_client::val(value).lower()])).columns(USER_COLUMNS)).await?
     } else {
-        q.first(&format!("SELECT {USER_COLUMNS} FROM users WHERE username = $1"), &[&value.to_lowercase()]).await?
+        q.first(Query::table("users").index("users_username_key", KeyRange::eq([value.to_lowercase()])).columns(USER_COLUMNS)).await?
     };
     match row {
         Some(r) => Ok(Some(UserRow::from_row(&r)?)),
@@ -141,9 +141,16 @@ pub async fn insert_user(q: Q<'_>, u: &NewUser<'_>) -> Result<String> {
     let id = new_id("usr");
     let verified_at = u.email_verified.then(js_now);
     let inserted = q
-        .execute(
-            "INSERT INTO users (id, username, name, email, email_verified_at, kind, owner_id, password_hash) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-            &[&id, &u.username, &u.name, &u.email, &verified_at, &u.kind, &u.owner_id, &u.password_hash],
+        .insert(
+            Insert::into("users")
+                .set("id", id.as_str())
+                .set("username", u.username)
+                .set("name", u.name)
+                .set("email", u.email)
+                .set("email_verified_at", verified_at.map(time))
+                .set("kind", u.kind)
+                .set("owner_id", u.owner_id)
+                .set("password_hash", u.password_hash),
         )
         .await;
     match inserted {
@@ -154,6 +161,12 @@ pub async fn insert_user(q: Q<'_>, u: &NewUser<'_>) -> Result<String> {
     }
 }
 
+/// A new password, as a PHC string.
+pub async fn set_password_hash(q: Q<'_>, user_id: &str, hash: &str) -> Result<()> {
+    q.update(Update::table("users").key([user_id]).set("password_hash", hash).set("updated_at", now())).await?;
+    Ok(())
+}
+
 /// Disabling overrides every access row without deleting it (§6 rule 5):
 /// sessions end, and refreshes, app passwords and keys stop because each
 /// check reads disabled_at. Re-enabling restores the access they had.
@@ -162,7 +175,7 @@ pub async fn set_disabled(q: Q<'_>, app: &App, user: &UserRow, disabled: bool, a
         return Ok(());
     }
     let at = disabled.then(js_now);
-    q.execute("UPDATE users SET disabled_at = $2, updated_at = now() WHERE id = $1", &[&user.id, &at]).await?;
+    q.update(Update::table("users").key([user.id.as_str()]).set("disabled_at", at.map(time)).set("updated_at", now())).await?;
     if disabled {
         end_user_sessions(q, app, &user.id, None).await?;
         emit_all(q, app, "user.disabled", json!({ "sub": user.id })).await?;
@@ -174,12 +187,11 @@ pub async fn set_disabled(q: Q<'_>, app: &App, user: &UserRow, disabled: bool, a
 /// its own data. A person who owns bots keeps them from being orphaned: they
 /// are deleted or reassigned first.
 pub async fn delete_user(q: Q<'_>, app: &App, user: &UserRow, actor: Option<&str>, ip: Option<&str>) -> Result<()> {
-    let bots: i32 = q.one("SELECT count(*)::int AS n FROM users WHERE owner_id = $1", &[&user.id]).await?.try_get("n")?;
-    if bots > 0 {
+    if q.exists(Query::table("users").index("users_owner", KeyRange::eq([user.id.as_str()]))).await? {
         bail!(409, "conflict", "This user owns bot users; delete them or give them another owner first.");
     }
     end_user_sessions(q, app, &user.id, None).await?;
     emit_all(q, app, "user.deleted", json!({ "sub": user.id })).await?;
-    q.execute("DELETE FROM users WHERE id = $1", &[&user.id]).await?;
+    q.delete(Delete::from("users").key([user.id.as_str()])).await?;
     audit(q, Audit::new(actor, "user.delete").user(Some(&user.id)).ip(ip).detail(json!({ "username": user.username }))).await
 }

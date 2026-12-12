@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, sign, type KeyObject } from "node:crypto";
+import { col, days, Delete, hours, Insert, KeyRange, minutes, now, Query, seconds, Update } from "@hoie/database-client";
 import {
   API_CSP,
   authorizeParams,
@@ -38,6 +39,12 @@ let seq = 0;
 // A username of its own for each test.
 function uname(prefix: string): string {
   return `${prefix}-${(++seq).toString(36)}${randomBytes(2).toString("hex")}`;
+}
+
+// A span of time the database gives in microseconds (a timestamp minus a
+// timestamp), in whole seconds, rounded.
+function secs(micros: number): number {
+  return Math.round(micros / 1e6);
 }
 
 function post(base: string, path: string, fields: Record<string, string> | string, headers: Record<string, string> = {}): Promise<Response> {
@@ -170,7 +177,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
   let signingKey: { kid: string; key: KeyObject } | null = null;
   async function forge(claims: Record<string, unknown>, header: Record<string, unknown> = {}): Promise<string> {
     if (!signingKey) {
-      const [row] = await stack.db`SELECT kid, private_key_enc FROM signing_keys WHERE sign_from <= now() ORDER BY sign_from DESC LIMIT 1`;
+      const row = (await stack.row(Query.table("signing_keys").filter(col("sign_from").le(now())).orderBy(col("sign_from").desc()).columns(["kid", "private_key_enc"])))!;
       signingKey = { kid: row.kid, key: createPrivateKey({ key: stack.crypt.decrypt(row.private_key_enc, row.kid), format: "der", type: "pkcs8" }) };
     }
     const h = b64u(JSON.stringify({ alg: "EdDSA", typ: "at+jwt", kid: signingKey.kid, ...header }));
@@ -227,8 +234,8 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(key.x).toMatch(/^[A-Za-z0-9_-]{43}$/);
       const thumb = b64u(createHash("sha256").update(JSON.stringify({ crv: "Ed25519", kty: "OKP", x: key.x })).digest());
       expect(key.kid).toBe(thumb);
-      const [row] = await stack.db`SELECT kid FROM signing_keys`;
-      expect(row.kid).toBe(thumb);
+      const row = await stack.row(Query.table("signing_keys").columns(["kid"]));
+      expect(row!.kid).toBe(thumb);
     });
 
     test.each([
@@ -271,10 +278,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
     test("a secret with a space is sent as + and decoded", async () => {
       const secret = "s3cret pw with spaces and + plus";
-      await stack.db`INSERT INTO client_secrets (client_id, secret_hash) VALUES ('mailbox', ${sha256(secret)})`;
+      await stack.db.insert(Insert.into("client_secrets").set("client_id", "mailbox").set("secret_hash", sha256(secret)));
       const header = `Basic ${Buffer.from(`mailbox:${secret.replace(/\+/g, "%2B").replace(/ /g, "+")}`).toString("base64")}`;
       expect(await errorOf(await probe(header))).toEqual(INVALID_REFRESH);
-      await stack.db`UPDATE client_secrets SET revoked_at = now() WHERE secret_hash = ${sha256(secret)}`;
+      await stack.db.update(Update.table("client_secrets").filter(col("secret_hash").eq(sha256(secret))).set("revoked_at", now()));
     });
 
     test.each([
@@ -308,7 +315,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       const second = await stack.clientSecret("wiki");
       expect(await errorOf(await probe(basic("wiki", second)))).toEqual(INVALID_REFRESH);
       expect(await errorOf(await probe(stack.basic("wiki")))).toEqual(INVALID_REFRESH);
-      await stack.db`UPDATE client_secrets SET revoked_at = now() WHERE secret_hash = ${sha256(second)}`;
+      await stack.db.update(Update.table("client_secrets").filter(col("secret_hash").eq(sha256(second))).set("revoked_at", now()));
       const res = await probe(basic("wiki", second));
       expect(res.headers.get("WWW-Authenticate")).toBe('Basic realm="auth"');
       expect(await errorOf(res)).toEqual(INVALID_CLIENT);
@@ -574,13 +581,15 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         expect(res.headers.getSetCookie()).toEqual([]);
         await res.body?.cancel();
         // Stored hashed, bound to the client, session, redirect URI, challenge and nonce, for 60 seconds.
-        const [row] = await stack.db`
-          SELECT client_id, session_id, redirect_uri, code_challenge, nonce, used_at,
-                 extract(epoch FROM expires_at - now())::int AS ttl
-          FROM auth_codes WHERE code_hash = ${sha256(url.searchParams.get("code")!)}`;
+        const row = await stack.row(
+          Query.table("auth_codes")
+            .key([sha256(url.searchParams.get("code")!)])
+            .columns(["client_id", "session_id", "redirect_uri", "code_challenge", "nonce", "used_at"])
+            .select("ttl", col("expires_at").sub(now())),
+        );
         expect(row).toMatchObject({ client_id: "wiki", session_id: browser.sessionId, redirect_uri: REDIRECTS.wiki, code_challenge: p.code_challenge, nonce: p.nonce, used_at: null });
-        expect(row.ttl).toBeGreaterThan(55);
-        expect(row.ttl).toBeLessThanOrEqual(60);
+        expect(secs(row!.ttl)).toBeGreaterThan(55);
+        expect(secs(row!.ttl)).toBeLessThanOrEqual(60);
       });
 
       test("the code comes back to a private-use-scheme redirect URI", async () => {
@@ -592,8 +601,8 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       test("a nonce is stored as null when none is sent", async () => {
         const fresh = await stack.session(user);
         const { code } = await codeFor(fresh, "wiki", { scope: "profile", nonce: null });
-        const [row] = await stack.db`SELECT nonce FROM auth_codes WHERE code_hash = ${sha256(code)}`;
-        expect(row.nonce).toBeNull();
+        const row = await stack.row(Query.table("auth_codes").key([sha256(code)]).columns(["nonce"]));
+        expect(row!.nonce).toBeNull();
       });
     });
 
@@ -625,15 +634,15 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         await expectLogin(await go(b, p), loginLocation(p));
         b.cookies.set("__Host-auth", randomToken());
         await expectLogin(await go(b, p), loginLocation(p));
-        const expired = await stack.session(user, { expiresIn: "-1 second" });
+        const expired = await stack.session(user, { expiresIn: -1 });
         await expectLogin(await go(expired, p), loginLocation(p));
-        const ended = await stack.session(user, { endsIn: "-1 second" });
+        const ended = await stack.session(user, { endsIn: -1 });
         await expectLogin(await go(ended, p), loginLocation(p));
       });
 
       test("a disabled user's session is no session", async () => {
         const { user: u, browser: b } = await signedIn({ wiki: "member" });
-        await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${u.id}`;
+        await stack.db.update(Update.table("users").key([u.id]).set("disabled_at", now()));
         const p = valid();
         await expectLogin(await go(b, p), loginLocation(p));
       });
@@ -694,8 +703,13 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
           message: "You don't have access to notes. Ask an administrator for access.",
           links: [{ href: "/account", text: "Your account" }],
         });
-        expect(await stack.db`SELECT 1 FROM auth_codes a JOIN sessions s ON s.id = a.session_id WHERE s.user_id = ${u.id}`).toHaveLength(0);
-        expect(await stack.db`SELECT 1 FROM access WHERE user_id = ${u.id} AND service = 'notes'`).toHaveLength(0);
+        const codes = Query.table("sessions")
+          .alias("s")
+          .index("sessions_user", KeyRange.eq([u.id]))
+          .join(Query.table("auth_codes").alias("a").index("auth_codes_session", KeyRange.eq([col("s.id")])))
+          .columns(["a.code_hash"]);
+        expect(await stack.rows(codes)).toHaveLength(0);
+        expect(await stack.rows(Query.table("access").key([u.id, "notes"]))).toHaveLength(0);
       });
 
       test("an invite-only service grants nothing at sign-in", async () => {
@@ -703,7 +717,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         const res = await go(b, authorizeParams("wiki", REDIRECTS.wiki!, pkce().challenge));
         expect(res.status).toBe(403);
         expect((await pageOf(res)).message).toBe("You don't have access to wiki. Ask an administrator for access.");
-        expect(await stack.db`SELECT 1 FROM access WHERE user_id = ${u.id}`).toHaveLength(0);
+        expect(await stack.rows(Query.table("access").range(KeyRange.eq([u.id])))).toHaveLength(0);
       });
 
       test("prompt=none without a role is access_denied", async () => {
@@ -717,7 +731,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         const { user: u, browser: b } = await signedIn({});
         const { code } = await codeFor(b, "tasks");
         expect(code).toMatch(CODE);
-        const [row] = await stack.db`SELECT role, granted_by FROM access WHERE user_id = ${u.id} AND service = 'tasks'`;
+        const row = await stack.row(Query.table("access").key([u.id, "tasks"]).columns(["role", "granted_by"]));
         expect(row).toEqual({ role: "user", granted_by: u.id });
         const audits = (await stack.audit("access.put")).filter((a) => a.user_id === u.id);
         expect(audits).toHaveLength(1);
@@ -734,7 +748,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       test("prompt=none on an open service also grants the default role", async () => {
         const { user: u, browser: b } = await signedIn({});
         await codeFor(b, "tasks", { prompt: "none" });
-        expect(await stack.db`SELECT role FROM access WHERE user_id = ${u.id} AND service = 'tasks'`).toEqual([{ role: "user" }]);
+        expect(await stack.rows(Query.table("access").key([u.id, "tasks"]).columns(["role"]))).toEqual([{ role: "user" }]);
       });
 
       test("an MFA role without a second factor in the session: to the second-factor sign-in when the user has one", async () => {
@@ -832,7 +846,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(it.header).toEqual({ alg: "EdDSA", typ: "JWT", kid: at.header.kid });
       const id = await stack.verified(body.id_token, "JWT");
       expect(Object.keys(id).sort()).toEqual(ID_CLAIMS);
-      const [s] = await stack.db`SELECT extract(epoch FROM auth_time)::bigint AS t FROM sessions WHERE id = ${browser.sessionId}`;
+      const s = await stack.row(Query.table("sessions").key([browser.sessionId!]).columns(["auth_time"]));
       expect(id).toMatchObject({
         iss: stack.issuer,
         sub: user.id,
@@ -842,7 +856,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         name: user.name,
         role: "member",
         nonce: params.nonce,
-        auth_time: Number(s.t),
+        auth_time: Math.round(s!.auth_time.getTime() / 1000),
         amr: ["pwd"],
         email: user.email,
         email_verified: true,
@@ -851,12 +865,17 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(Math.abs(id.auth_time - (Date.now() / 1000 - 30))).toBeLessThan(10);
 
       // Stored hashed, bound to the SSO session and ending with it.
-      const [rt] = await stack.db`
-        SELECT r.family_id, r.session_id, r.user_id, r.client_id, r.expires_at = s.ends_at AS with_session, r.rotated_at, r.revoked_at
-        FROM refresh_tokens r JOIN sessions s ON s.id = r.session_id WHERE r.token_hash = ${sha256(body.refresh_token)}`;
+      const rt = await stack.row(
+        Query.table("refresh_tokens")
+          .alias("r")
+          .key([sha256(body.refresh_token)])
+          .join(Query.table("sessions").alias("s").key([col("r.session_id")]))
+          .columns(["r.family_id", "r.session_id", "r.user_id", "r.client_id", "r.rotated_at", "r.revoked_at"])
+          .select("with_session", col("r.expires_at").eq(col("s.ends_at"))),
+      );
       expect(rt).toEqual({ family_id: browser.sessionId, session_id: browser.sessionId, user_id: user.id, client_id: "wiki", with_session: true, rotated_at: null, revoked_at: null });
-      const [used] = await stack.db`SELECT used_at IS NOT NULL AS used FROM auth_codes WHERE code_hash = ${sha256(code)}`;
-      expect(used.used).toBe(true);
+      const used = await stack.row(Query.table("auth_codes").key([sha256(code)]).select("used", col("used_at").isNotNull()));
+      expect(used!.used).toBe(true);
     });
 
     test("the ID token has no nonce when none was sent; a user without email has null and false", async () => {
@@ -891,22 +910,29 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       const id = await stack.verified(body.id_token, "JWT");
       expect(id.aud).toBe("tasks-ios");
       expect(id.sid).toBe(at.sid);
-      const [rt] = await stack.db`
-        SELECT family_id, session_id, user_id, client_id, amr, extract(epoch FROM expires_at - now())::int AS ttl
-        FROM refresh_tokens WHERE token_hash = ${sha256(body.refresh_token)}`;
+      const rt = await stack.row(
+        Query.table("refresh_tokens")
+          .key([sha256(body.refresh_token)])
+          .columns(["family_id", "session_id", "user_id", "client_id", "amr"])
+          .select("ttl", col("expires_at").sub(now())),
+      );
       expect(rt).toMatchObject({ family_id: at.sid, session_id: null, user_id: user.id, client_id: "tasks-ios", amr: ["pwd"] });
-      expect(Math.abs(rt.ttl - 30 * 86400)).toBeLessThan(60);
+      expect(Math.abs(secs(rt!.ttl) - 30 * 86400)).toBeLessThan(60);
     });
 
     test("the exchange keeps the SSO session alive", async () => {
       const { browser } = await signedIn({ wiki: "member" });
       const { code, verifier } = await codeFor(browser, "wiki");
-      await stack.db`UPDATE sessions SET last_seen_at = now() - interval '1 hour', expires_at = now() + interval '1 hour' WHERE id = ${browser.sessionId}`;
+      await stack.db.update(Update.table("sessions").key([browser.sessionId!]).set("last_seen_at", now().sub(hours(1))).set("expires_at", now().add(hours(1))));
       expect((await exchange("wiki", code, verifier)).status).toBe(200);
-      const [s] = await stack.db`
-        SELECT last_seen_at > now() - interval '1 minute' AS seen, extract(epoch FROM expires_at - now())::int AS idle FROM sessions WHERE id = ${browser.sessionId}`;
-      expect(s.seen).toBe(true);
-      expect(Math.abs(s.idle - 7 * 86400)).toBeLessThan(60);
+      const s = await stack.row(
+        Query.table("sessions")
+          .key([browser.sessionId!])
+          .select("seen", col("last_seen_at").gt(now().sub(minutes(1))))
+          .select("idle", col("expires_at").sub(now())),
+      );
+      expect(s!.seen).toBe(true);
+      expect(Math.abs(secs(s!.idle) - 7 * 86400)).toBeLessThan(60);
     });
 
     test.each([
@@ -995,17 +1021,17 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("an expired code is invalid_grant", async () => {
       const { browser } = await signedIn({ wiki: "member" });
       const { code, verifier } = await codeFor(browser, "wiki");
-      await stack.db`UPDATE auth_codes SET expires_at = now() - interval '1 second' WHERE code_hash = ${sha256(code)}`;
+      await stack.db.update(Update.table("auth_codes").key([sha256(code)]).set("expires_at", now().sub(seconds(1))));
       expect(await errorOf(await exchange("wiki", code, verifier))).toEqual(INVALID_CODE);
     });
 
     test.each([
-      ["the session was ended", (u: TestUser, sid: string) => stack.db`DELETE FROM sessions WHERE id = ${sid}`],
-      ["the session expired", (u: TestUser, sid: string) => stack.db`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = ${sid}`],
-      ["the session reached its absolute end", (u: TestUser, sid: string) => stack.db`UPDATE sessions SET ends_at = now() - interval '1 second' WHERE id = ${sid}`],
-      ["the user was disabled", (u: TestUser) => stack.db`UPDATE users SET disabled_at = now() WHERE id = ${u.id}`],
-      ["the user's access was removed", (u: TestUser) => stack.db`DELETE FROM access WHERE user_id = ${u.id}`],
-      ["the role now needs MFA", (u: TestUser) => stack.db`UPDATE access SET role = 'admin' WHERE user_id = ${u.id}`],
+      ["the session was ended", (u: TestUser, sid: string) => stack.db.delete(Delete.from("sessions").key([sid]))],
+      ["the session expired", (u: TestUser, sid: string) => stack.db.update(Update.table("sessions").key([sid]).set("expires_at", now().sub(seconds(1))))],
+      ["the session reached its absolute end", (u: TestUser, sid: string) => stack.db.update(Update.table("sessions").key([sid]).set("ends_at", now().sub(seconds(1))))],
+      ["the user was disabled", (u: TestUser) => stack.db.update(Update.table("users").key([u.id]).set("disabled_at", now()))],
+      ["the user's access was removed", (u: TestUser) => stack.db.delete(Delete.from("access").range(KeyRange.eq([u.id])))],
+      ["the role now needs MFA", (u: TestUser) => stack.db.update(Update.table("access").range(KeyRange.eq([u.id])).set("role", "admin"))],
     ])("between authorization and exchange %s: invalid_grant", async (_, change) => {
       const { user, browser } = await signedIn({ wiki: "member" });
       const { code, verifier } = await codeFor(browser, "wiki");
@@ -1016,7 +1042,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("a role changed between authorization and exchange is the one in the tokens", async () => {
       const { user, browser } = await signedIn({ wiki: "admin" }, { amr: ["pwd", "otp", "mfa"] });
       const { code, verifier } = await codeFor(browser, "wiki");
-      await stack.db`UPDATE access SET role = 'owner' WHERE user_id = ${user.id}`;
+      await stack.db.update(Update.table("access").range(KeyRange.eq([user.id])).set("role", "owner"));
       const body = (await (await exchange("wiki", code, verifier)).json()) as TokenSet;
       expect((await stack.verified(body.access_token)).role).toBe("owner");
     });
@@ -1036,7 +1062,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     });
 
     test("sixty token requests a minute per client, then 429 with Retry-After", async () => {
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES ('client:wiki:token', now(), 59)`;
+      await stack.db.insert(Insert.into("throttle").set("key", "client:wiki:token").set("window_start", now()).set("hits", 59));
       expect(await errorOf(await refresh("wiki", "rt_unknown"))).toEqual(INVALID_REFRESH);
       const res = await refresh("wiki", "rt_unknown");
       const retry = Number(res.headers.get("Retry-After"));
@@ -1045,24 +1071,24 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(await errorOf(res)).toEqual({ status: 429, error: "rate_limited", description: "Too many token requests." });
       // Counted per client, and after authentication: other clients aren't touched.
       expect(await errorOf(await refresh("tasks", "rt_unknown"))).toEqual(INVALID_REFRESH);
-      const [row] = await stack.db`SELECT hits FROM throttle WHERE key = 'client:wiki:token'`;
-      expect(row.hits).toBe(61);
+      const row = await stack.row(Query.table("throttle").key(["client:wiki:token"]).columns(["hits"]));
+      expect(row!.hits).toBe(61);
     });
 
     test("an unauthenticated request doesn't count against the client", async () => {
       await form("/oauth/token", { grant_type: "refresh_token", refresh_token: "x" }, basic("wiki", "wrong"));
-      expect(await stack.db`SELECT 1 FROM throttle WHERE key = 'client:wiki:token'`).toHaveLength(0);
+      expect(await stack.rows(Query.table("throttle").key(["client:wiki:token"]))).toHaveLength(0);
     });
 
     test("a public client's limit is its own, and checked before the grant", async () => {
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES ('client:tasks-ios:token', now(), 60)`;
+      await stack.db.insert(Insert.into("throttle").set("key", "client:tasks-ios:token").set("window_start", now()).set("hits", 60));
       const res = await form("/oauth/token", { grant_type: "nonsense", client_id: "tasks-ios" });
       expect(res.headers.get("Retry-After")).not.toBeNull();
       expect(await errorOf(res)).toEqual({ status: 429, error: "rate_limited", description: "Too many token requests." });
     });
 
     test("a window that has passed starts again", async () => {
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES ('client:wiki:token', now() - interval '61 seconds', 500)`;
+      await stack.db.insert(Insert.into("throttle").set("key", "client:wiki:token").set("window_start", now().sub(seconds(61))).set("hits", 500));
       expect(await errorOf(await refresh("wiki", "rt_unknown"))).toEqual(INVALID_REFRESH);
     });
   });
@@ -1091,7 +1117,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("a new role is picked up at the next refresh", async () => {
       const { user, browser } = await signedIn({ tasks: "user", wiki: "member" }, { amr: ["pwd", "otp", "mfa"] });
       const tokens = await tokensFor(browser, "wiki");
-      await stack.db`UPDATE access SET role = 'owner' WHERE user_id = ${user.id} AND service = 'wiki'`;
+      await stack.db.update(Update.table("access").key([user.id, "wiki"]).set("role", "owner"));
       const body = (await (await refresh("wiki", tokens.refresh_token!)).json()) as TokenSet;
       expect((await stack.verified(body.access_token)).role).toBe("owner");
     });
@@ -1099,7 +1125,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("a new name is picked up at the next refresh", async () => {
       const { user, browser } = await signedIn({ wiki: "member" });
       const tokens = await tokensFor(browser, "wiki");
-      await stack.db`UPDATE users SET name = 'Alice Example', username = ${`${user.username}-x`} WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("name", "Alice Example").set("username", `${user.username}-x`));
       const body = (await (await refresh("wiki", tokens.refresh_token!)).json()) as TokenSet;
       expect(await stack.verified(body.access_token)).toMatchObject({ name: "Alice Example", username: `${user.username}-x` });
     });
@@ -1107,16 +1133,20 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("a refresh keeps the SSO session alive, up to its absolute end", async () => {
       const { browser } = await signedIn({ wiki: "member" });
       const tokens = await tokensFor(browser, "wiki");
-      await stack.db`UPDATE sessions SET last_seen_at = now() - interval '2 hours', expires_at = now() + interval '1 hour' WHERE id = ${browser.sessionId}`;
+      await stack.db.update(Update.table("sessions").key([browser.sessionId!]).set("last_seen_at", now().sub(hours(2))).set("expires_at", now().add(hours(1))));
       expect((await refresh("wiki", tokens.refresh_token!)).status).toBe(200);
-      const [s] = await stack.db`
-        SELECT last_seen_at > now() - interval '1 minute' AS seen, extract(epoch FROM expires_at - now())::int AS idle FROM sessions WHERE id = ${browser.sessionId}`;
-      expect(s.seen).toBe(true);
-      expect(Math.abs(s.idle - 7 * 86400)).toBeLessThan(60);
-      await stack.db`UPDATE sessions SET ends_at = now() + interval '2 days', expires_at = now() + interval '1 hour' WHERE id = ${browser.sessionId}`;
+      const s = await stack.row(
+        Query.table("sessions")
+          .key([browser.sessionId!])
+          .select("seen", col("last_seen_at").gt(now().sub(minutes(1))))
+          .select("idle", col("expires_at").sub(now())),
+      );
+      expect(s!.seen).toBe(true);
+      expect(Math.abs(secs(s!.idle) - 7 * 86400)).toBeLessThan(60);
+      await stack.db.update(Update.table("sessions").key([browser.sessionId!]).set("ends_at", now().add(days(2))).set("expires_at", now().add(hours(1))));
       expect((await refresh("wiki", tokens.refresh_token!)).status).toBe(200);
-      const [t] = await stack.db`SELECT expires_at = ends_at AS capped FROM sessions WHERE id = ${browser.sessionId}`;
-      expect(t.capped).toBe(true);
+      const t = await stack.row(Query.table("sessions").key([browser.sessionId!]).select("capped", col("expires_at").eq(col("ends_at"))));
+      expect(t!.capped).toBe(true);
     });
 
     test("missing or empty refresh_token is invalid_request", async () => {
@@ -1143,14 +1173,14 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     });
 
     test.each([
-      ["the SSO session ended", (u: TestUser, sid: string) => stack.db`DELETE FROM sessions WHERE id = ${sid}`],
-      ["the SSO session expired", (u: TestUser, sid: string) => stack.db`UPDATE sessions SET expires_at = now() - interval '1 second' WHERE id = ${sid}`],
-      ["the SSO session reached its end", (u: TestUser, sid: string) => stack.db`UPDATE sessions SET ends_at = now() - interval '1 second' WHERE id = ${sid}`],
-      ["the token expired", (u: TestUser) => stack.db`UPDATE refresh_tokens SET expires_at = now() - interval '1 second' WHERE user_id = ${u.id}`],
-      ["the token was revoked", (u: TestUser) => stack.db`UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = ${u.id}`],
-      ["the user was disabled", (u: TestUser) => stack.db`UPDATE users SET disabled_at = now() WHERE id = ${u.id}`],
-      ["the access was removed", (u: TestUser) => stack.db`DELETE FROM access WHERE user_id = ${u.id} AND service = 'wiki'`],
-      ["the role now needs MFA", (u: TestUser) => stack.db`UPDATE access SET role = 'admin' WHERE user_id = ${u.id} AND service = 'wiki'`],
+      ["the SSO session ended", (u: TestUser, sid: string) => stack.db.delete(Delete.from("sessions").key([sid]))],
+      ["the SSO session expired", (u: TestUser, sid: string) => stack.db.update(Update.table("sessions").key([sid]).set("expires_at", now().sub(seconds(1))))],
+      ["the SSO session reached its end", (u: TestUser, sid: string) => stack.db.update(Update.table("sessions").key([sid]).set("ends_at", now().sub(seconds(1))))],
+      ["the token expired", (u: TestUser) => stack.db.update(Update.table("refresh_tokens").index("refresh_tokens_user", KeyRange.eq([u.id])).set("expires_at", now().sub(seconds(1))))],
+      ["the token was revoked", (u: TestUser) => stack.db.update(Update.table("refresh_tokens").index("refresh_tokens_user", KeyRange.eq([u.id])).set("revoked_at", now()))],
+      ["the user was disabled", (u: TestUser) => stack.db.update(Update.table("users").key([u.id]).set("disabled_at", now()))],
+      ["the access was removed", (u: TestUser) => stack.db.delete(Delete.from("access").key([u.id, "wiki"]))],
+      ["the role now needs MFA", (u: TestUser) => stack.db.update(Update.table("access").key([u.id, "wiki"]).set("role", "admin"))],
     ])("confidential, %s: invalid_grant", async (_, change) => {
       const { user, browser } = await signedIn({ wiki: "member" });
       const tokens = await tokensFor(browser, "wiki");
@@ -1161,9 +1191,9 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("the SSO session's methods decide MFA: a step-up after sign-in lets an MFA role refresh", async () => {
       const { user, browser } = await signedIn({ wiki: "member" });
       const tokens = await tokensFor(browser, "wiki");
-      await stack.db`UPDATE access SET role = 'admin' WHERE user_id = ${user.id}`;
+      await stack.db.update(Update.table("access").range(KeyRange.eq([user.id])).set("role", "admin"));
       expect(await errorOf(await refresh("wiki", tokens.refresh_token!))).toEqual(INVALID_REFRESH);
-      await stack.db`UPDATE sessions SET amr = '{pwd,otp,mfa}' WHERE id = ${browser.sessionId}`;
+      await stack.db.update(Update.table("sessions").key([browser.sessionId!]).set("amr", ["pwd", "otp", "mfa"]));
       expect((await refresh("wiki", tokens.refresh_token!)).status).toBe(200);
     });
 
@@ -1193,16 +1223,21 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         expect(body.refresh_token).toMatch(REFRESH);
         expect(body.refresh_token).not.toBe(tokens.refresh_token);
         expect(await stack.verified(body.access_token, "at+jwt")).toMatchObject({ sub: user.id, aud: "tasks", sid, role: "user" });
-        const rows = await stack.db`
-          SELECT token_hash = ${sha256(tokens.refresh_token!)} AS old, rotated_at IS NOT NULL AS rotated, family_id, amr,
-                 extract(epoch FROM expires_at - now())::int AS ttl
-          FROM refresh_tokens WHERE user_id = ${user.id} ORDER BY created_at`;
-        expect(rows.map((r: any) => [r.old, r.rotated, r.family_id])).toEqual([
+        const rows = await stack.rows(
+          Query.table("refresh_tokens")
+            .index("refresh_tokens_user", KeyRange.eq([user.id]))
+            .orderBy(col("created_at"))
+            .select("old", col("token_hash").eq(sha256(tokens.refresh_token!)))
+            .select("rotated", col("rotated_at").isNotNull())
+            .columns(["family_id", "amr"])
+            .select("ttl", col("expires_at").sub(now())),
+        );
+        expect(rows.map((r) => [r.old, r.rotated, r.family_id])).toEqual([
           [true, true, sid],
           [false, false, sid],
         ]);
-        expect(rows[1].amr).toEqual(["pwd"]);
-        expect(Math.abs(rows[1].ttl - 30 * 86400)).toBeLessThan(60);
+        expect(rows[1]!.amr).toEqual(["pwd"]);
+        expect(Math.abs(secs(rows[1]!.ttl) - 30 * 86400)).toBeLessThan(60);
         const next = await refresh("tasks-ios", body.refresh_token);
         expect(next.status).toBe(200);
         await next.body?.cancel();
@@ -1210,14 +1245,14 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
       test("the family outlives the SSO session it started from", async () => {
         const { browser, tokens } = await publicTokens();
-        await stack.db`DELETE FROM sessions WHERE id = ${browser.sessionId}`;
+        await stack.db.delete(Delete.from("sessions").key([browser.sessionId!]));
         expect((await refresh("tasks-ios", tokens.refresh_token!)).status).toBe(200);
       });
 
       test("the old token still works for 30 seconds after rotation", async () => {
         const { user, tokens } = await publicTokens();
         const first = (await (await refresh("tasks-ios", tokens.refresh_token!)).json()) as TokenSet;
-        await stack.db`UPDATE refresh_tokens SET rotated_at = now() - interval '25 seconds' WHERE token_hash = ${sha256(tokens.refresh_token!)}`;
+        await stack.db.update(Update.table("refresh_tokens").key([sha256(tokens.refresh_token!)]).set("rotated_at", now().sub(seconds(25))));
         const again = await refresh("tasks-ios", tokens.refresh_token!);
         expect(again.status).toBe(200);
         const second = (await again.json()) as TokenSet;
@@ -1226,17 +1261,17 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         // Both successors live; the grace runs from the first rotation.
         expect((await refresh("tasks-ios", first.refresh_token!)).status).toBe(200);
         expect((await refresh("tasks-ios", second.refresh_token!)).status).toBe(200);
-        const [r] = await stack.db`SELECT extract(epoch FROM now() - rotated_at)::int AS age FROM refresh_tokens WHERE token_hash = ${sha256(tokens.refresh_token!)}`;
-        expect(r.age).toBeGreaterThanOrEqual(24);
-        expect(await stack.db`SELECT 1 FROM refresh_tokens WHERE user_id = ${user.id} AND revoked_at IS NOT NULL`).toHaveLength(0);
+        const r = await stack.row(Query.table("refresh_tokens").key([sha256(tokens.refresh_token!)]).select("age", now().sub(col("rotated_at"))));
+        expect(secs(r!.age)).toBeGreaterThanOrEqual(24);
+        expect(await stack.rows(Query.table("refresh_tokens").index("refresh_tokens_user", KeyRange.eq([user.id])).filter(col("revoked_at").isNotNull()))).toHaveLength(0);
       });
 
       test("reuse past the grace period ends the whole family, audited, alerted and announced", async () => {
         const { user, tokens, sid } = await publicTokens();
         const next = (await (await refresh("tasks-ios", tokens.refresh_token!)).json()) as TokenSet;
-        await stack.db`UPDATE refresh_tokens SET rotated_at = now() - interval '31 seconds' WHERE token_hash = ${sha256(tokens.refresh_token!)}`;
+        await stack.db.update(Update.table("refresh_tokens").key([sha256(tokens.refresh_token!)]).set("rotated_at", now().sub(seconds(31))));
         expect(await errorOf(await refresh("tasks-ios", tokens.refresh_token!))).toEqual(INVALID_REFRESH);
-        expect(await stack.db`SELECT 1 FROM refresh_tokens WHERE family_id = ${sid} AND revoked_at IS NULL`).toHaveLength(0);
+        expect(await stack.rows(Query.table("refresh_tokens").index("refresh_tokens_family", KeyRange.eq([sid])).filter(col("revoked_at").isNull()))).toHaveLength(0);
         expect(await errorOf(await refresh("tasks-ios", next.refresh_token!))).toEqual(INVALID_REFRESH);
         const audits = (await stack.audit("refresh.reuse")).filter((a) => a.user_id === user.id);
         expect(audits).toHaveLength(1);
@@ -1252,10 +1287,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       });
 
       test.each([
-        ["the token expired (30 days idle)", (u: TestUser) => stack.db`UPDATE refresh_tokens SET expires_at = now() - interval '1 second' WHERE user_id = ${u.id}`],
-        ["the token was revoked", (u: TestUser) => stack.db`UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = ${u.id}`],
-        ["the user was disabled", (u: TestUser) => stack.db`UPDATE users SET disabled_at = now() WHERE id = ${u.id}`],
-        ["the role is gone", (u: TestUser) => stack.db`DELETE FROM access WHERE user_id = ${u.id}`],
+        ["the token expired (30 days idle)", (u: TestUser) => stack.db.update(Update.table("refresh_tokens").index("refresh_tokens_user", KeyRange.eq([u.id])).set("expires_at", now().sub(seconds(1))))],
+        ["the token was revoked", (u: TestUser) => stack.db.update(Update.table("refresh_tokens").index("refresh_tokens_user", KeyRange.eq([u.id])).set("revoked_at", now()))],
+        ["the user was disabled", (u: TestUser) => stack.db.update(Update.table("users").key([u.id]).set("disabled_at", now()))],
+        ["the role is gone", (u: TestUser) => stack.db.delete(Delete.from("access").range(KeyRange.eq([u.id])))],
       ])("public, %s: invalid_grant", async (_, change) => {
         const { user, tokens } = await publicTokens();
         await change(user);
@@ -1288,9 +1323,9 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
             const t = (await (
               await backChannel(other, "/oauth/token", { grant_type: "authorization_code", code, redirect_uri: REDIRECTS["tasks-ios"]!, code_verifier: verifier, client_id: "tasks-ios" })
             ).json()) as TokenSet;
-            await other.db`UPDATE access SET role = 'admin' WHERE user_id = ${u.id}`;
+            await other.db.update(Update.table("access").range(KeyRange.eq([u.id])).set("role", "admin"));
             // The SSO session's methods no longer matter: the family's do.
-            await other.db`UPDATE sessions SET amr = '{pwd,otp,mfa}' WHERE user_id = ${u.id}`;
+            await other.db.update(Update.table("sessions").index("sessions_user", KeyRange.eq([u.id])).set("amr", ["pwd", "otp", "mfa"]));
             return backChannel(other, "/oauth/token", { grant_type: "refresh_token", refresh_token: t.refresh_token!, client_id: "tasks-ios" });
           };
           expect(await errorOf(await run(["pwd"]))).toEqual(INVALID_REFRESH);
@@ -1308,9 +1343,16 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         const insert = async (clientId: string, sessionId: string | null) => {
           const token = `rt_${randomToken()}`;
           const family = sessionId ?? newId("ses");
-          await stack.db`
-            INSERT INTO refresh_tokens (token_hash, family_id, session_id, user_id, client_id, expires_at, amr)
-            VALUES (${sha256(token)}, ${family}, ${sessionId}, ${user.id}, ${clientId}, now() + interval '1 day', '{pwd}')`;
+          await stack.db.insert(
+            Insert.into("refresh_tokens")
+              .set("token_hash", sha256(token))
+              .set("family_id", family)
+              .set("session_id", sessionId)
+              .set("user_id", user.id)
+              .set("client_id", clientId)
+              .set("expires_at", now().add(days(1)))
+              .set("amr", ["pwd"]),
+          );
           return token;
         };
         // Rows of each shape work for the type they were issued to …
@@ -1340,7 +1382,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(audits).toHaveLength(1);
       expect(audits[0]).toMatchObject({ actor: "cli_wiki", ip: null, detail: { client: "wiki" } });
       // The SSO session is untouched, and nothing is announced.
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${browser.sessionId}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("sessions").key([browser.sessionId!]))).toHaveLength(1);
       expect((await stack.outbox("wiki")).filter((e) => e.payload.sid === browser.sessionId)).toHaveLength(0);
       // Revoking it again is a quiet 200.
       expect((await form("/oauth/revoke", { token: a.refresh_token! }, stack.basic("wiki"))).status).toBe(200);
@@ -1381,7 +1423,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       const res = await form("/oauth/revoke", { token: tokens.refresh_token!, client_id: "tasks-ios" });
       expect(res.status).toBe(200);
       expect(await res.json()).toEqual({});
-      expect(await stack.db`SELECT 1 FROM refresh_tokens WHERE family_id = ${sid} AND revoked_at IS NULL`).toHaveLength(0);
+      expect(await stack.rows(Query.table("refresh_tokens").index("refresh_tokens_family", KeyRange.eq([sid])).filter(col("revoked_at").isNull()))).toHaveLength(0);
       expect(await errorOf(await refresh("tasks-ios", rotated.refresh_token!))).toEqual(INVALID_REFRESH);
       expect((await stack.outbox("tasks")).filter((e) => e.type === "session.ended" && e.payload.sid === sid).map((e) => e.payload)).toEqual([{ sid }]);
       await stack.http.waitForEvent("tasks", "session.ended", (e) => e.payload.sid === sid);
@@ -1389,7 +1431,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(audits).toHaveLength(1);
       expect(audits[0]).toMatchObject({ actor: "cli_tasks", detail: { client: "tasks-ios" } });
       // The SSO session is not the family: it lives on.
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${browser.sessionId}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("sessions").key([browser.sessionId!]))).toHaveLength(1);
     });
 
     test("missing, empty or repeated token is invalid_request", async () => {
@@ -1420,19 +1462,30 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       kind: "app_password" | "api_key",
       service: string,
       scopes: string[],
-      opts: { expiresAt?: string; revoked?: boolean; lastUsed?: string } = {},
+      // expiresIn: seconds from now (a day unless given); lastUsed: seconds ago.
+      opts: { expiresIn?: number; revoked?: boolean; lastUsed?: number } = {},
     ): Promise<{ id: string; secret: string }> {
       const id = newId(kind === "app_password" ? "apw" : "key");
       const secret = kind === "app_password" ? base32(randomBytes(10)).match(/.{4}/g)!.join("-") : `testkey_${id}_${randomToken()}`;
-      await stack.db`
-        INSERT INTO credentials (id, user_id, kind, service, scopes, name, secret_hash, expires_at, revoked_at, last_used_at)
-        VALUES (${id}, ${user.id}, ${kind}, ${service}, ${stack.db.array(scopes, "TEXT")}, 'test', ${sha256(secret)},
-                now() + ${opts.expiresAt ?? "1 day"}::interval, ${opts.revoked ? new Date() : null},
-                ${opts.lastUsed === undefined ? null : stack.db`now() - ${opts.lastUsed}::interval`})`;
+      await stack.db.insert(
+        Insert.into("credentials")
+          .set("id", id)
+          .set("user_id", user.id)
+          .set("kind", kind)
+          .set("service", service)
+          .set("scopes", scopes)
+          .set("name", "test")
+          .set("secret_hash", sha256(secret))
+          .set("expires_at", now().add(seconds(opts.expiresIn ?? 86400)))
+          .set("revoked_at", opts.revoked ? new Date() : null)
+          .set("last_used_at", opts.lastUsed === undefined ? null : now().sub(seconds(opts.lastUsed))),
+      );
       return { id, secret };
     }
 
     const introspect = (clientId: string, token: string, headers: Record<string, string> = {}) => form("/oauth/introspect", { token }, stack.basic(clientId), headers);
+    // The mailbox client's failure counters: its own, and one per address.
+    const failures = Query.table("throttle").filter(col("key").like("client:mailbox:introspect-fail%"));
 
     test("an app password of the caller's service is active, with its owner, scopes, role and id", async () => {
       const user = await stack.user({ username: uname("ip"), access: { mailbox: "admin" } });
@@ -1461,7 +1514,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("an API key without an expiry is active", async () => {
       const user = await stack.user({ username: uname("ik"), access: { tasks: "user" } });
       const { id, secret } = await credential(user, "api_key", "tasks", ["tasks:read", "tasks:write"]);
-      await stack.db`UPDATE credentials SET expires_at = NULL WHERE id = ${id}`;
+      await stack.db.update(Update.table("credentials").key([id]).set("expires_at", null));
       expect(await (await introspect("tasks", secret)).json()).toMatchObject({ active: true, scope: "tasks:read tasks:write" });
     });
 
@@ -1469,12 +1522,12 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       ["an unknown secret", async () => "abcd-efgh-ijkl-mnop", "mailbox"],
       ["another service's credential", async (u: TestUser) => (await credential(u, "app_password", "mailbox", ["imap"])).secret, "wiki"],
       ["a revoked credential", async (u: TestUser) => (await credential(u, "app_password", "mailbox", ["imap"], { revoked: true })).secret, "mailbox"],
-      ["an expired credential", async (u: TestUser) => (await credential(u, "api_key", "tasks", ["tasks:read"], { expiresAt: "-1 second" })).secret, "tasks"],
+      ["an expired credential", async (u: TestUser) => (await credential(u, "api_key", "tasks", ["tasks:read"], { expiresIn: -1 })).secret, "tasks"],
       [
         "a credential of a disabled owner",
         async (u: TestUser) => {
           const c = await credential(u, "app_password", "mailbox", ["imap"]);
-          await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${u.id}`;
+          await stack.db.update(Update.table("users").key([u.id]).set("disabled_at", now()));
           return c.secret;
         },
         "mailbox",
@@ -1483,7 +1536,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         "a credential whose owner has no role on the service",
         async (u: TestUser) => {
           const c = await credential(u, "app_password", "mailbox", ["imap"]);
-          await stack.db`DELETE FROM access WHERE user_id = ${u.id} AND service = 'mailbox'`;
+          await stack.db.delete(Delete.from("access").key([u.id, "mailbox"]));
           return c.secret;
         },
         "mailbox",
@@ -1507,16 +1560,17 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       const user = await stack.user({ username: uname("lu"), access: { mailbox: "user" } });
       const { id, secret } = await credential(user, "app_password", "mailbox", ["imap"]);
       await introspect("mailbox", secret);
-      const [a] = await stack.db`SELECT last_used_at > now() - interval '1 minute' AS recent FROM credentials WHERE id = ${id}`;
-      expect(a.recent).toBe(true);
-      await stack.db`UPDATE credentials SET last_used_at = now() - interval '30 seconds' WHERE id = ${id}`;
+      const a = await stack.row(Query.table("credentials").key([id]).select("recent", col("last_used_at").gt(now().sub(minutes(1)))));
+      expect(a!.recent).toBe(true);
+      await stack.db.update(Update.table("credentials").key([id]).set("last_used_at", now().sub(seconds(30))));
       await introspect("mailbox", secret);
-      const [b] = await stack.db`SELECT extract(epoch FROM now() - last_used_at)::int AS age FROM credentials WHERE id = ${id}`;
-      expect(b.age).toBeGreaterThanOrEqual(29);
-      await stack.db`UPDATE credentials SET last_used_at = now() - interval '2 minutes' WHERE id = ${id}`;
+      const age = Query.table("credentials").key([id]).select("age", now().sub(col("last_used_at")));
+      const b = await stack.row(age);
+      expect(secs(b!.age)).toBeGreaterThanOrEqual(29);
+      await stack.db.update(Update.table("credentials").key([id]).set("last_used_at", now().sub(minutes(2))));
       await introspect("mailbox", secret);
-      const [c] = await stack.db`SELECT extract(epoch FROM now() - last_used_at)::int AS age FROM credentials WHERE id = ${id}`;
-      expect(c.age).toBeLessThan(10);
+      const c = await stack.row(age);
+      expect(secs(c!.age)).toBeLessThan(10);
     });
 
     test("missing, empty or repeated token is invalid_request", async () => {
@@ -1531,7 +1585,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     });
 
     test("600 a minute per client, then 429", async () => {
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES ('client:mailbox:introspect', now(), 599)`;
+      await stack.db.insert(Insert.into("throttle").set("key", "client:mailbox:introspect").set("window_start", now()).set("hits", 599));
       expect((await introspect("mailbox", "x")).status).toBe(200);
       const res = await introspect("mailbox", "x");
       expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(0);
@@ -1544,16 +1598,16 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       const user = await stack.user({ username: uname("fc"), access: { mailbox: "user" } });
       const { secret } = await credential(user, "app_password", "mailbox", ["imap"]);
       await introspect("mailbox", secret);
-      expect(await stack.db`SELECT key FROM throttle WHERE key LIKE 'client:mailbox:introspect-fail%'`).toHaveLength(0);
+      expect(await stack.rows(failures.columns(["key"]))).toHaveLength(0);
       await introspect("mailbox", "wrong");
       await introspect("mailbox", "wrong");
-      expect(await stack.db`SELECT key, hits FROM throttle WHERE key LIKE 'client:mailbox:introspect-fail%'`).toEqual([{ key: "client:mailbox:introspect-fail", hits: 2 }]);
+      expect(await stack.rows(failures.columns(["key", "hits"]))).toEqual([{ key: "client:mailbox:introspect-fail", hits: 2 }]);
     });
 
     test("1000 failures an hour per client, then 429 for every check, good or bad", async () => {
       const user = await stack.user({ username: uname("fl"), access: { mailbox: "user" } });
       const { secret } = await credential(user, "app_password", "mailbox", ["imap"]);
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES ('client:mailbox:introspect-fail', now() - interval '30 minutes', 999)`;
+      await stack.db.insert(Insert.into("throttle").set("key", "client:mailbox:introspect-fail").set("window_start", now().sub(minutes(30))).set("hits", 999));
       expect(await (await introspect("mailbox", "wrong")).json()).toEqual({ active: false });
       for (const token of ["wrong", secret]) {
         const res = await introspect("mailbox", token);
@@ -1563,14 +1617,14 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         expect(await errorOf(res)).toEqual({ status: 429, error: "rate_limited", description: "Too many failed checks." });
       }
       // A window that has passed counts no more.
-      await stack.db`UPDATE throttle SET window_start = now() - interval '61 minutes' WHERE key = 'client:mailbox:introspect-fail'`;
+      await stack.db.update(Update.table("throttle").key(["client:mailbox:introspect-fail"]).set("window_start", now().sub(minutes(61))));
       expect((await introspect("mailbox", secret)).status).toBe(200);
     });
 
     test("the address in X-Real-IP keys nothing when it is the request's own", async () => {
       // Through the trusted proxy, X-Real-IP is the request's address.
       for (const ip of ["203.0.113.9", "not-an-address"]) await introspect("mailbox", "wrong", { "X-Real-IP": ip });
-      expect((await stack.db`SELECT key FROM throttle WHERE key LIKE 'client:mailbox:introspect-fail%'`).map((r: any) => r.key)).toEqual(["client:mailbox:introspect-fail"]);
+      expect((await stack.rows(failures.columns(["key"]))).map((r) => r.key)).toEqual(["client:mailbox:introspect-fail"]);
     });
 
     describe("per end-user address (a client not behind the proxy)", () => {
@@ -1592,7 +1646,8 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         await ask("wrong", "127.0.0.1");
         await ask("wrong", "garbage");
         await ask("wrong");
-        const rows = await stack.db`SELECT key, hits FROM throttle WHERE key LIKE 'client:mailbox:introspect-fail%' ORDER BY key`;
+        // In key order: the table's primary key.
+        const rows = await stack.rows(failures.columns(["key", "hits"]));
         expect(rows).toEqual([
           { key: "client:mailbox:introspect-fail", hits: 6 },
           { key: "client:mailbox:introspect-fail:198.51.100.4", hits: 2 },
@@ -1603,7 +1658,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       test("10 failures per address in 15 minutes, then 429 for that address only", async () => {
         const user = await stack.user({ username: uname("fa"), access: { mailbox: "user" } });
         const { secret } = await credential(user, "app_password", "mailbox", ["imap"]);
-        await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES ('client:mailbox:introspect-fail:198.51.100.7', now() - interval '5 minutes', 9)`;
+        await stack.db.insert(Insert.into("throttle").set("key", "client:mailbox:introspect-fail:198.51.100.7").set("window_start", now().sub(minutes(5))).set("hits", 9));
         expect(await (await ask("wrong", "198.51.100.7")).json()).toEqual({ active: false });
         for (const token of ["wrong", secret]) {
           const res = await ask(token, "198.51.100.7");
@@ -1653,7 +1708,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
     test("an access token of any service; the user as they are now", async () => {
       const { user, browser } = await signedIn({ tasks: "user" }, { email: null });
       const tokens = await tokensFor(browser, "tasks-ios");
-      await stack.db`UPDATE users SET name = 'Bob Example' WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("name", "Bob Example"));
       expect(await (await ask(`Bearer ${tokens.access_token}`)).json()).toEqual({
         sub: user.id,
         username: user.username,
@@ -1735,9 +1790,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         const s = await signedIn({ wiki: "member" });
         const t = await tokensFor(s.browser, "wiki");
         expect((await ask(`Bearer ${t.access_token}`)).status).toBe(200);
-        await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${s.user.id}`;
+        // A Date, not the database's now(): this block's own now() is the test's clock in seconds.
+        await stack.db.update(Update.table("users").key([s.user.id]).set("disabled_at", new Date()));
         await expectRefused(await ask(`Bearer ${t.access_token}`));
-        await stack.db`DELETE FROM users WHERE id = ${s.user.id}`;
+        await stack.db.delete(Delete.from("users").key([s.user.id]));
         await expectRefused(await ask(`Bearer ${t.access_token}`));
       });
     });
@@ -1759,8 +1815,8 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(res.status).toBe(302);
       expect(res.headers.get("Location")).toBe(back(WIKI_HOME, { state: "st-é 1" }));
       expectSessionCookieCleared(res);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${sid}`).toHaveLength(0);
-      expect(await stack.db`SELECT 1 FROM refresh_tokens WHERE session_id = ${sid}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").key([sid]))).toHaveLength(0);
+      expect(await stack.rows(Query.table("refresh_tokens").index("refresh_tokens_session", KeyRange.eq([sid])))).toHaveLength(0);
       for (const service of ["wiki", "tasks"]) {
         expect((await stack.outbox(service)).filter((e) => e.type === "session.ended" && e.payload.sid === sid).map((e) => e.payload)).toEqual([{ sid }]);
       }
@@ -1781,7 +1837,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(res.status).toBe(200);
       expectSessionCookieCleared(res);
       expect(await pageOf(res)).toEqual({ status: 200, title: "Signed out", h1: "Signed out", message: "You are signed out.", links: [{ href: "/login", text: "Sign in again" }] });
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${browser.sessionId}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").key([browser.sessionId!]))).toHaveLength(0);
       const audits = (await stack.audit("logout")).filter((a) => a.user_id === user.id);
       expect(audits.map((a) => a.detail)).toEqual([{ client: null }]);
     });
@@ -1838,7 +1894,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
         message: "The app sent you here with a return address it hasn't registered.",
         links: [],
       });
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${browser.sessionId}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("sessions").key([browser.sessionId!]))).toHaveLength(1);
     });
 
     test.each(["client_id", "post_logout_redirect_uri", "state"])("a repeated %s: an error page, and the session lives on", async (name) => {
@@ -1847,7 +1903,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       q.append(name, q.get(name)!);
       const res = await browser.request(`/logout?${q}`);
       expect(await pageOf(res)).toEqual({ status: 400, title: "Sign-out failed", h1: "Sign-out failed", message: "A parameter is repeated.", links: [] });
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${browser.sessionId}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("sessions").key([browser.sessionId!]))).toHaveLength(1);
     });
   });
 });

@@ -1,11 +1,13 @@
 //! The pages around an account's life: sign-up, invitations, activation,
 //! password reset and email verification (docs/DESIGN.md U5–U7, A1).
 
+use hoie_database_client::{col, now, val, Delete, KeyRange, Query, Update};
 use serde_json::{json, Value};
 
 use crate::alerts::Alert;
 use crate::app::App;
 use crate::audit::{audit, Audit};
+use crate::db::texts;
 use crate::emails::{address_in_use_email, reset_email, security_notice, verify_email};
 use crate::error::{Error, Result};
 use crate::factors::{check_second_factor, factors_of, recovery_code_valid, use_recovery_code};
@@ -20,7 +22,7 @@ use crate::server::Ctx;
 use crate::sessions::{end_user_sessions, load_session};
 use crate::throttle::{clear, failure_wait, hit, record_failure};
 use crate::tokens::{consume_token, email_allowed, issue_token, peek_token, Purpose};
-use crate::users::{find_user, find_user_by_login, insert_user, is_username, NewUser, UserRow};
+use crate::users::{find_user, find_user_by_login, insert_user, is_username, set_password_hash, NewUser, UserRow};
 use crate::util::{char_count, form_encode, has_control, js_trim, utf16_prefix};
 
 const SIGNUPS_PER_IP: i32 = 10;
@@ -151,7 +153,7 @@ pub async fn post_signup(ctx: Ctx) -> Result<Response> {
         let new = NewUser { username: &username, name: &name, email: None, email_verified: false, kind: "person", owner_id: None, password_hash: Some(&hash) };
         let id = insert_user(q, &new).await?;
         let token = issue_token(q, Purpose::VerifyEmail, &id, Some(&email)).await?;
-        let taken = q.first("SELECT 1 FROM users WHERE lower(email) = lower($1)", &[&email]).await?.is_some();
+        let taken = q.exists(Query::table("users").index("users_email", KeyRange::eq([val(email.as_str()).lower()]))).await?;
         let message = if taken { address_in_use_email(&email) } else { verify_email(&app.config.issuer, &email, &token) };
         let mailing = app.clone();
         tx.after(move || mailing.mail(message));
@@ -362,15 +364,18 @@ pub async fn post_activate(ctx: Ctx) -> Result<Response> {
         let Some(used) = consume_token(q, Purpose::Activate, token).await? else { return Ok(false) };
         // Only for the address it was sent to, and only before the account has a
         // password: after that, a reset (with its second factor) is the way in.
+        let sent_to = used.email.as_deref().unwrap_or("");
         let set = q
-            .query(
-                "UPDATE users SET password_hash = $2, email_verified_at = now(), updated_at = now()
-                 WHERE id = $1 AND password_hash IS NULL AND email IS NOT NULL AND lower(email) = lower($3)
-                 RETURNING 1",
-                &[&used.user_id, &hash, &used.email.as_deref().unwrap_or("")],
+            .update(
+                Update::table("users")
+                    .key([used.user_id.as_str()])
+                    .filter(col("password_hash").is_null().and(col("email").is_not_null()).and(col("email").lower().eq(val(sent_to).lower())))
+                    .set("password_hash", hash.as_str())
+                    .set("email_verified_at", now())
+                    .set("updated_at", now()),
             )
             .await?;
-        if set.is_empty() {
+        if set.affected() == 0 {
             return Ok(false);
         }
         audit(q, Audit::new(Some(&used.user_id), "user.activate").user(Some(&used.user_id)).ip(ctx.ip())).await?;
@@ -544,7 +549,7 @@ async fn finish_reset(app: &App, user: &UserRow, hash: &str, ip: Option<&str>, m
     let tx = app.begin().await?;
     let work = async {
         let q = tx.q();
-        q.execute("UPDATE users SET password_hash = $2, updated_at = now() WHERE id = $1", &[&user.id, &hash]).await?;
+        set_password_hash(q, &user.id, hash).await?;
         // A reset ends every session and refresh token (§9.1).
         end_user_sessions(q, app, &user.id, None).await?;
         audit(q, Audit::new(Some(&user.id), "password.reset").user(Some(&user.id)).ip(ip).detail(json!({ "method": method }))).await?;
@@ -715,9 +720,12 @@ pub async fn post_verify_email(ctx: Ctx) -> Result<Response> {
         let q = tx.q();
         let Some(used) = consume_token(q, Purpose::VerifyEmail, token).await? else { return Ok(false) };
         let Some(email) = used.email.filter(|e| !e.is_empty()) else { return Ok(false) };
-        q.execute("UPDATE users SET email = $2, email_verified_at = now(), updated_at = now() WHERE id = $1", &[&used.user_id, &email]).await?;
+        q.update(Update::table("users").key([used.user_id.as_str()]).set("email", email.as_str()).set("email_verified_at", now()).set("updated_at", now())).await?;
         // Links sent to any other address stop working.
-        q.execute("DELETE FROM one_time_tokens WHERE user_id = $1 AND purpose IN ('verify_email', 'reset') AND used_at IS NULL", &[&used.user_id]).await?;
+        let pending = Query::table("one_time_tokens")
+            .index("one_time_tokens_user", KeyRange::eq([used.user_id.as_str()]))
+            .filter(col("purpose").in_list(texts(&["verify_email", "reset"])).and(col("used_at").is_null()));
+        q.delete(Delete::rows(pending)).await?;
         audit(q, Audit::new(Some(&used.user_id), "email.verify").user(Some(&used.user_id)).ip(ctx.ip())).await?;
         Ok(true)
     }

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import { col, Delete, Insert, KeyRange, now, Query, Update, val } from "@hoie/database-client";
 import { basic, type Browser, checked, enabled, ID, linkIn, nest, newId, pkce, authorizeParams, REDIRECTS, backChannel, sha256, Stack, type TestUser } from "./harness";
 
 // The administration half of the management API (docs/DESIGN.md §6, §7.5,
@@ -145,12 +146,12 @@ describe.skipIf(!enabled)("administration API", () => {
     });
 
     test("none of the refused calls changed anything", async () => {
-      const [row] = await stack.db`SELECT name, disabled_at FROM users WHERE id = ${target.id}`;
+      const row = await stack.row(Query.table("users").key([target.id]).columns(["name", "disabled_at"]));
       expect(row).toEqual({ name: target.name, disabled_at: null });
-      expect(await stack.db`SELECT role FROM access WHERE user_id = ${target.id}`).toEqual([{ role: "member" }]);
-      expect(await stack.db`SELECT 1 FROM users WHERE username = 'matrix-user'`).toHaveLength(0);
-      expect(await stack.db`SELECT 1 FROM invites WHERE email = 'matrix@example.com'`).toHaveLength(0);
-      expect(await stack.db`SELECT 1 FROM credentials WHERE user_id = ${bot.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([target.id])).columns(["role"]))).toEqual([{ role: "member" }]);
+      expect(await stack.rows(Query.table("users").filter(col("username").eq("matrix-user")))).toHaveLength(0);
+      expect(await stack.rows(Query.table("invites").filter(col("email").eq("matrix@example.com")))).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").filter(col("user_id").eq(bot.id)))).toHaveLength(0);
     });
 
     test.each([
@@ -178,21 +179,21 @@ describe.skipIf(!enabled)("administration API", () => {
       await expectError(await root.api("PATCH", path, { name: "Changed" }, {}, { origin: "https://evil.example.com" }), 403, "forbidden", "The request's Origin is not this issuer.");
       await expectError(await root.api("PATCH", path, { name: "Changed" }, {}, { origin: null }), 403, "forbidden", "The request's Origin is not this issuer.");
       expect((await root.api("GET", path)).status).toBe(200);
-      expect((await stack.db`SELECT name FROM users WHERE id = ${target.id}`)[0].name).toBe(target.name);
+      expect((await stack.row(Query.table("users").key([target.id]).columns(["name"])))!.name).toBe(target.name);
     });
 
     test("a session that is not an admin's any more, or of a disabled admin, is refused", async () => {
       const gone = await stack.admin(uname("demoted"));
-      await stack.db`DELETE FROM access WHERE user_id = ${gone.user.id}`;
+      await stack.db.delete(Delete.from("access").range(KeyRange.eq([gone.user.id])));
       await expectError(await gone.browser.api("GET", "/v1/audit"), 403, "forbidden", "This needs the auth admin role.");
       const off = await stack.admin(uname("off"));
-      await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${off.user.id}`;
+      await stack.db.update(Update.table("users").key([off.user.id]).set("disabled_at", now()));
       await expectError(await off.browser.api("GET", "/v1/audit"), 401, "unauthorized", "Sign in first.");
     });
 
     test("an expired session is nobody", async () => {
       const u = await stack.user({ username: uname("exp"), access: { auth: "admin" }, totp: true });
-      const b = await stack.session(u, { amr: ["pwd", "otp", "mfa"], expiresIn: "-1 second" });
+      const b = await stack.session(u, { amr: ["pwd", "otp", "mfa"], expiresIn: -1 });
       await expectError(await b.api("GET", "/v1/audit"), 401, "unauthorized", "Sign in first.");
     });
   });
@@ -405,7 +406,7 @@ describe.skipIf(!enabled)("administration API", () => {
         created_at: expect.stringMatching(ISO),
       });
       expect(user.id).toStartWith("usr_");
-      const [row] = await stack.db`SELECT password_hash, email_verified_at FROM users WHERE id = ${user.id}`;
+      const row = await stack.row(Query.table("users").key([user.id]).columns(["password_hash", "email_verified_at"]));
       expect(row).toEqual({ password_hash: null, email_verified_at: null });
 
       const mail = await stack.smtp.waitFor(`${username}@Example.com`, (m) => m.subject === "Activate your account");
@@ -413,7 +414,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const link = linkIn(mail);
       expect(`${link.origin}${link.pathname}`).toBe(`${stack.issuer}/activate`);
       expect((await checked(link)).status).toBe(200);
-      const tokens = await stack.db`SELECT purpose, email FROM one_time_tokens WHERE user_id = ${user.id}`;
+      const tokens = await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)).columns(["purpose", "email"]));
       expect(tokens).toEqual([{ purpose: "activate", email: `${username}@Example.com` }]);
 
       const [a] = await auditOf("user.create", user.id);
@@ -428,7 +429,7 @@ describe.skipIf(!enabled)("administration API", () => {
       await adminAlert(`created the bot ${username}`);
       const [a] = await auditOf("user.create", bot.id);
       expect(a!.detail).toEqual({ username, kind: "bot" });
-      expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE user_id = ${bot.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(bot.id)))).toHaveLength(0);
 
       const owner = await stack.user({ username: uname("own") });
       const owned = await bodyOf(await root.api("POST", "/v1/users", { username: uname("bot"), kind: "bot", email: null, owner_id: owner.id }), 201);
@@ -635,7 +636,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const fresh = `${uname("nm")}@example.com`;
       const body = await bodyOf(await root.api("PATCH", `/v1/users/${user.id}`, { email: fresh }), 200);
       expect(body).toMatchObject({ email: fresh, email_verified: false });
-      expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)))).toHaveLength(0);
       expect((await checked(linkIn(resetMail))).status).toBe(404);
 
       const notice = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: your email address is changing");
@@ -660,7 +661,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const second = await stack.smtp.waitFor(fresh, (m) => m.subject === "Activate your account");
       expect((await checked(linkIn(first))).status).toBe(404);
       expect((await checked(linkIn(second))).status).toBe(200);
-      expect(await stack.db`SELECT purpose, email FROM one_time_tokens WHERE user_id = ${created.id}`).toEqual([{ purpose: "activate", email: fresh }]);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(created.id)).columns(["purpose", "email"]))).toEqual([{ purpose: "activate", email: fresh }]);
       await stack.smtp.waitFor(`${username}@example.com`, (m) => m.subject === "Security notice: your email address is changing");
     });
 
@@ -669,7 +670,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const other = await stack.user({ username: uname("po") });
       await bodyOf(await root.api("PATCH", `/v1/users/${user.id}`, { email: user.email!.toUpperCase() }), 200);
       expect(await auditOf("user.update", user.id)).toEqual([]);
-      expect((await stack.db`SELECT email, email_verified_at IS NOT NULL AS v FROM users WHERE id = ${user.id}`)[0]).toEqual({ email: user.email, v: true });
+      expect(await stack.row(Query.table("users").key([user.id]).columns(["email"]).select("v", col("email_verified_at").isNotNull()))).toEqual({ email: user.email, v: true });
       await expectError(await root.api("PATCH", `/v1/users/${user.id}`, { email: "nope" }), 400, "invalid_request", "That is not an email address.");
       await expectError(await root.api("PATCH", `/v1/users/${user.id}`, { email: null }), 400, "invalid_request", "That is not an email address.");
       await expectError(
@@ -678,7 +679,7 @@ describe.skipIf(!enabled)("administration API", () => {
         "conflict",
         "Another account uses that email address.",
       );
-      expect((await stack.db`SELECT name, email FROM users WHERE id = ${user.id}`)[0]).toEqual({ name: user.name, email: user.email });
+      expect(await stack.row(Query.table("users").key([user.id]).columns(["name", "email"]))).toEqual({ name: user.name, email: user.email });
     });
 
     test("name and email together are one audit row and one alert", async () => {
@@ -703,8 +704,8 @@ describe.skipIf(!enabled)("administration API", () => {
       const body = await bodyOf(await root.api("PATCH", `/v1/users/${user.id}`, { disabled: true }), 200);
       expect(body.disabled).toBe(true);
       expect((await b.api("GET", "/v1/me")).status).toBe(401);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE user_id = ${user.id}`).toHaveLength(0);
-      expect(await stack.db`SELECT role FROM access WHERE user_id = ${user.id}`).toEqual([{ role: "member" }]);
+      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])).columns(["role"]))).toEqual([{ role: "member" }]);
       const events = (await stack.outbox()).filter((e) => e.type === "user.disabled" && e.payload.sub === user.id);
       expect(events.map((e) => e.service).sort()).toEqual(["mailbox", "tasks", "wiki"]);
       for (const e of events) expect(e.payload).toEqual({ sub: user.id });
@@ -733,7 +734,7 @@ describe.skipIf(!enabled)("administration API", () => {
     test.each([["a string", "true"], ["null", null], ["a number", 1], ["an object", {}]])("disabled as %s is refused", async (_, disabled) => {
       const user = await stack.user({ username: uname("pdx") });
       await expectError(await root.api("PATCH", `/v1/users/${user.id}`, { name: "Kept?", disabled }), 400, "invalid_request", "disabled is true or false.");
-      expect((await stack.db`SELECT name, disabled_at FROM users WHERE id = ${user.id}`)[0]).toEqual({ name: user.name, disabled_at: null });
+      expect(await stack.row(Query.table("users").key([user.id]).columns(["name", "disabled_at"]))).toEqual({ name: user.name, disabled_at: null });
     });
 
     test("owner_id: a bot's changes to another person; not to a bot, an unknown user, or for a person", async () => {
@@ -750,7 +751,7 @@ describe.skipIf(!enabled)("administration API", () => {
       await expectError(await root.api("PATCH", `/v1/users/${bot.id}`, { owner_id: [admin.user.id] }), 404, "not_found", "No such user.");
       await expectError(await root.api("PATCH", `/v1/users/${bot.id}`, nest(JSON.stringify({ owner_id: "<nest>" }))), 400, "invalid_request", "The body is not valid JSON.");
       await expectError(await root.api("PATCH", `/v1/users/${next.id}`, { owner_id: admin.user.id }), 400, "invalid_request", "Only a bot user has an owner.");
-      expect((await stack.db`SELECT owner_id FROM users WHERE id = ${bot.id}`)[0].owner_id).toBe(next.id);
+      expect((await stack.row(Query.table("users").key([bot.id]).columns(["owner_id"])))!.owner_id).toBe(next.id);
     });
 
     test("the body is read after the user is found", async () => {
@@ -768,8 +769,8 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(res.status).toBe(204);
       expect(await res.text()).toBe("");
       for (const table of ["users", "access", "sessions", "totp"]) {
-        const col = table === "users" ? "id" : "user_id";
-        expect(await stack.db.unsafe(`SELECT 1 FROM ${table} WHERE ${col} = $1`, [user.id])).toHaveLength(0);
+        const column = table === "users" ? "id" : "user_id";
+        expect(await stack.rows(Query.table(table).filter(col(column).eq(user.id)))).toHaveLength(0);
       }
       const events = (await stack.outbox()).filter((e) => e.type === "user.deleted" && e.payload.sub === user.id);
       expect(events.map((e) => e.service).sort()).toEqual(["mailbox", "tasks", "wiki"]);
@@ -784,7 +785,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const owner = await stack.user({ username: uname("dow") });
       const bot = await stack.user({ username: uname("dbt"), kind: "bot", ownerId: owner.id });
       await expectError(await root.api("DELETE", `/v1/users/${owner.id}`), 409, "conflict", "This user owns bot users; delete them or give them another owner first.");
-      expect(await stack.db`SELECT 1 FROM users WHERE id = ${owner.id}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("users").key([owner.id]))).toHaveLength(1);
       expect((await root.api("DELETE", `/v1/users/${bot.id}`)).status).toBe(204);
       expect((await root.api("DELETE", `/v1/users/${owner.id}`)).status).toBe(204);
     });
@@ -817,7 +818,7 @@ describe.skipIf(!enabled)("administration API", () => {
     test("an identical put changes nothing: the same row, no audit row, no event", async () => {
       const user = await stack.user({ username: uname("ai") });
       await stack.grant(user.id, "wiki", "admin", "host-cli");
-      const [before] = await stack.db`SELECT granted_at FROM access WHERE user_id = ${user.id}`;
+      const before = (await stack.row(Query.table("access").range(KeyRange.eq([user.id])).columns(["granted_at"])))!;
       const body = await bodyOf(await root.api("PUT", `/v1/users/${user.id}/access/wiki`, { role: "admin" }), 200);
       expect(body).toEqual({ service: "wiki", role: "admin", granted_by: "host-cli", granted_at: before.granted_at.toISOString() });
       expect(await auditOf("access.put", user.id)).toEqual([]);
@@ -829,7 +830,7 @@ describe.skipIf(!enabled)("administration API", () => {
       await expectError(await root.api("PUT", `/v1/users/${user.id}/access/wiki`, { role: "superuser" }), 400, "invalid_request", '"superuser" is not a role of wiki: use member, admin, owner.');
       await expectError(await root.api("PUT", `/v1/users/${user.id}/access/wiki`, { role: "" }), 400, "invalid_request", '"" is not a role of wiki: use member, admin, owner.');
       await expectError(await root.api("PUT", `/v1/users/${user.id}/access/wiki`, { role: "Member" }), 400, "invalid_request", '"Member" is not a role of wiki: use member, admin, owner.');
-      expect(await stack.db`SELECT 1 FROM access WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])))).toHaveLength(0);
     });
 
     test.each([["missing", undefined], ["null", null], ["a number", 1], ["an array", ["member"]], ["an object", { name: "member" }]])(
@@ -893,7 +894,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const user = await stack.user({ username: uname("dr"), access: { wiki: "admin" } });
       const res = await root.api("DELETE", `/v1/users/${user.id}/access/wiki`);
       expect(res.status).toBe(204);
-      expect(await stack.db`SELECT 1 FROM access WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])))).toHaveLength(0);
       const [a] = await auditOf("access.delete", user.id);
       expect(a).toMatchObject({ actor: admin.user.id, ip: root.ip, detail: { service: "wiki", previous: "admin" } });
       expect((await stack.outbox("wiki")).filter((e) => e.payload.sub === user.id).map((e) => [e.type, e.payload])).toEqual([
@@ -909,7 +910,7 @@ describe.skipIf(!enabled)("administration API", () => {
       await expectError(await root.api("DELETE", `/v1/users/${user.id}/access/tasks`), 409, "conflict", text);
       const none = await stack.user({ username: uname("dn") });
       await expectError(await root.api("DELETE", `/v1/users/${none.id}/access/tasks`), 409, "conflict", text);
-      expect(await stack.db`SELECT role FROM access WHERE user_id = ${user.id}`).toEqual([{ role: "user" }]);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])).columns(["role"]))).toEqual([{ role: "user" }]);
     });
 
     test("unknown service and user", async () => {
@@ -925,7 +926,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const [a] = await auditOf("access.delete", user.id);
       expect(a).toMatchObject({ actor: "cli_wiki", detail: { service: "wiki", previous: "member" } });
       await expectError(await asClient("wiki", "DELETE", `/v1/users/${user.id}/access/wiki`), 404, "not_found", "The user has no role on this service.");
-      expect(await stack.db`SELECT service FROM access WHERE user_id = ${user.id}`).toEqual([{ service: "mailbox" }]);
+      expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])).columns(["service"]))).toEqual([{ service: "mailbox" }]);
     });
   });
 
@@ -946,7 +947,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(own).toEqual({ items: [{ service: "wiki", role: "member", granted_by: "host-cli", granted_at: expect.stringMatching(ISO) }], next: null });
       const none = await stack.user({ username: uname("lb"), access: { tasks: "user" } });
       expect(await bodyOf(await asClient("wiki", "GET", `/v1/users/${none.id}/access`), 200)).toEqual({ items: [], next: null });
-      await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("disabled_at", now()));
       expect(await bodyOf(await asClient("wiki", "GET", `/v1/users/${user.id}/access`), 200)).toEqual({ items: [], next: null });
       expect((await bodyOf(await root.api("GET", `/v1/users/${user.id}/access`), 200)).items).toHaveLength(3);
       await expectError(await root.api("GET", `/v1/users/${newId("usr")}/access`), 404, "not_found", "No such user.");
@@ -974,7 +975,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(res.status).toBe(204);
       expect((await a.api("GET", "/v1/me")).status).toBe(401);
       expect((await b.api("GET", "/v1/me")).status).toBe(401);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(user.id)))).toHaveLength(0);
       const ended = (await stack.outbox("wiki")).filter((e) => e.type === "session.ended" && e.payload.sid === a.sessionId);
       expect(ended.map((e) => e.payload)).toEqual([{ sid: a.sessionId }]);
       const refreshed = await backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token }, stack.basic("wiki"));
@@ -999,22 +1000,22 @@ describe.skipIf(!enabled)("administration API", () => {
       const mail = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Reset your password");
       const link = linkIn(mail);
       expect(`${link.origin}${link.pathname}`).toBe(`${stack.issuer}/reset/confirm`);
-      expect(await stack.db`SELECT purpose, email FROM one_time_tokens WHERE user_id = ${user.id}`).toEqual([{ purpose: "reset", email: user.email }]);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)).columns(["purpose", "email"]))).toEqual([{ purpose: "reset", email: user.email }]);
       expect(await auditOf("reset.sent", user.id)).toEqual([expect.objectContaining({ actor: admin.user.id, ip: root.ip, detail: {} })]);
       await adminAlert(`sent a reset link to ${user.username}`);
       // The factors and sessions stay.
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(1);
       expect((await s.api("GET", "/v1/me")).status).toBe(200);
       expect(await auditOf("mfa.cleared", user.id)).toEqual([]);
     });
 
     test("clear_mfa removes every factor, signs the user out, and tells them", async () => {
       const user = await stack.user({ username: uname("rc"), totp: true, recoveryCodes: 4 });
-      await stack.db`INSERT INTO passkeys (id, user_id, credential_id, public_key, name) VALUES (${newId("pk")}, ${user.id}, ${randomBytes(16)}, ${randomBytes(32)}, 'Key')`;
+      await stack.db.insert(Insert.into("passkeys").set("id", newId("pk")).set("user_id", user.id).set("credential_id", randomBytes(16)).set("public_key", randomBytes(32)).set("name", "Key"));
       const s = await stack.session(user, { amr: ["pwd", "otp", "mfa"] });
       expect((await root.api("POST", `/v1/users/${user.id}/reset`, { clear_mfa: true })).status).toBe(204);
       for (const table of ["totp", "passkeys", "recovery_codes", "sessions"]) {
-        expect(await stack.db.unsafe(`SELECT 1 FROM ${table} WHERE user_id = $1`, [user.id])).toHaveLength(0);
+        expect(await stack.rows(Query.table(table).filter(col("user_id").eq(user.id)))).toHaveLength(0);
       }
       expect((await s.api("GET", "/v1/me")).status).toBe(401);
       const notice = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: two-factor authentication was cleared by an administrator");
@@ -1024,7 +1025,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(await auditOf("mfa.cleared", user.id)).toEqual([expect.objectContaining({ actor: admin.user.id, ip: root.ip, detail: {} })]);
       expect(await auditOf("reset.sent", user.id)).toEqual([]);
       await adminAlert(`cleared the MFA of ${user.username}`);
-      expect(await stack.db`SELECT 1 FROM one_time_tokens WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)))).toHaveLength(0);
     });
 
     test("both: one alert naming both, both mails, both audit rows", async () => {
@@ -1040,7 +1041,7 @@ describe.skipIf(!enabled)("administration API", () => {
     test("clear_mfa on an account without an email works, and mails no one", async () => {
       const user = await stack.user({ username: uname("rn"), email: null, totp: true });
       expect((await root.api("POST", `/v1/users/${user.id}/reset`, { clear_mfa: true })).status).toBe(204);
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(0);
       await adminAlert(`cleared the MFA of ${user.username}`);
     });
 
@@ -1068,7 +1069,7 @@ describe.skipIf(!enabled)("administration API", () => {
         "The user has no email address to send a link to.",
       );
       // Refused whole: the factor stays.
-      expect(await stack.db`SELECT 1 FROM totp WHERE user_id = ${user.id}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("totp").key([user.id]))).toHaveLength(1);
     });
 
     test("the order of checks: the user, the body, then what it asks", async () => {
@@ -1181,7 +1182,7 @@ describe.skipIf(!enabled)("administration API", () => {
         "forbidden",
         "You need a role on mailbox to create app passwords for it.",
       );
-      expect(await stack.db`SELECT 1 FROM credentials WHERE user_id IN (${bot.id}, ${noRole.id})`).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").filter(col("user_id").inList([bot.id, noRole.id])))).toHaveLength(0);
     });
 
     test("a bot's credential is not reachable through another bot", async () => {
@@ -1218,7 +1219,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const mail = await stack.smtp.waitFor(email, (m) => m.subject === "You're invited to wiki");
       const link = linkIn(mail);
       expect(`${link.origin}${link.pathname}`).toBe(`${stack.issuer}/invite`);
-      expect(await stack.db`SELECT 1 FROM invites WHERE id = ${invite.id} AND token_hash = ${sha256(link.searchParams.get("token")!)}`).toHaveLength(1);
+      expect(await stack.rows(Query.table("invites").key([invite.id]).filter(col("token_hash").eq(sha256(link.searchParams.get("token")!))))).toHaveLength(1);
       const [a] = (await stack.audit("invite.create")).filter((r) => r.detail.id === invite.id);
       expect(a).toMatchObject({ actor: admin.user.id, user_id: null, ip: root.ip, detail: { id: invite.id, service: "wiki", role: "admin" } });
       await adminAlert("invited someone to wiki as admin");
@@ -1275,7 +1276,7 @@ describe.skipIf(!enabled)("administration API", () => {
         "conflict",
         "notes is closed to sign-up, so it takes no invitations; an admin grants access to existing accounts.",
       );
-      expect(await stack.db`SELECT 1 FROM invites WHERE email = ${email}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("invites").filter(col("email").eq(email)))).toHaveLength(0);
     });
 
     test("3 an hour to one address, from anyone; then 429 with Retry-After", async () => {
@@ -1291,7 +1292,7 @@ describe.skipIf(!enabled)("administration API", () => {
         expect(retry).toBeLessThanOrEqual(3600);
         await expectError(res, 429, "rate_limited", "Too many invitations; try again later.");
       }
-      expect(await stack.db`SELECT 1 FROM invites WHERE lower(email) = lower(${email})`).toHaveLength(3);
+      expect(await stack.rows(Query.table("invites").filter(col("email").lower().eq(val(email).lower())))).toHaveLength(3);
     });
 
     test("10 an hour from one admin, and 10 from one client, each counted on its own", async () => {
@@ -1391,7 +1392,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(seen).toEqual({ ...invite, accepted_by: user.id, accepted_at: expect.stringMatching(ISO) });
       expect(Math.abs(Date.parse(seen.accepted_at) - Date.now())).toBeLessThan(60_000);
       // Never lowering the role held.
-      expect(await stack.db`SELECT role FROM access WHERE user_id = ${user.id} AND service = 'wiki'`).toEqual([{ role: "admin" }]);
+      expect(await stack.rows(Query.table("access").key([user.id, "wiki"]).columns(["role"]))).toEqual([{ role: "admin" }]);
       expect((await stack.outbox("wiki")).filter((e) => e.type === "invite.accepted").map((e) => e.payload)).toContainEqual({ invite: invite.id, sub: user.id });
       const listed = await bodyOf(await root.api("GET", `/v1/invites?service=wiki&after=${invite.id.slice(0, -1)}&limit=100`), 200);
       expect(listed.items.find((i: any) => i.id === invite.id)).toEqual(seen);
@@ -1471,7 +1472,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const user = await stack.user({ username: uname("al") });
       // Far past the sequence; as text they'd sort 900000000, 80000000, 7000000, 3000000000, 2000000000.
       const ids = [3_000_000_000, 2_000_000_000, 900_000_000, 80_000_000, 7_000_000];
-      for (const id of [...ids].reverse()) await stack.db`INSERT INTO audit (id, action, user_id) VALUES (${id}, 'user.update', ${user.id})`;
+      for (const id of [...ids].reverse()) await stack.db.insert(Insert.into("audit").set("id", id).set("action", "user.update").set("user_id", user.id));
       const all = await bodyOf(await root.api("GET", `/v1/audit?user=${user.id}`), 200);
       expect(all.items.map((r: any) => r.id)).toEqual(ids.map(String));
       let next: string | null = null;
@@ -1483,7 +1484,7 @@ describe.skipIf(!enabled)("administration API", () => {
       } while (next);
       expect(paged).toEqual(ids.map(String));
       expect((await bodyOf(await root.api("GET", `/v1/audit?user=${user.id}&after=${ids[2]}`), 200)).items.map((r: any) => r.id)).toEqual(ids.slice(3).map(String));
-      await stack.db`DELETE FROM audit WHERE user_id = ${user.id}`;
+      await stack.db.delete(Delete.from("audit").filter(col("user_id").eq(user.id)));
     });
 
     test.each([

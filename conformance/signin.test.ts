@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { col, count, Delete, Insert, KeyRange, minutes, now, Query, seconds, Update } from "@hoie/database-client";
 import { SoftAuthenticator, UP, type Edits } from "./authenticator";
 import { API_CSP, b64u, backChannel, checked, CLI, enabled, nest, randomToken, SECURITY_HEADERS, sha256, signInTo, Stack, totp, type Browser, type TestUser } from "./harness";
 
@@ -193,13 +194,15 @@ describe.skipIf(!enabled)("signing in", () => {
   });
 
   const throttleHits = async (key: string): Promise<number | null> => {
-    const [row] = await stack.db`SELECT hits FROM throttle WHERE key = ${key}`;
+    const row = await stack.row(Query.table("throttle").key([key]).columns(["hits"]));
     return row ? Number(row.hits) : null;
   };
   const sessionByToken = async (token: string | undefined) => {
-    const [row] = await stack.db`
-      SELECT id, user_id, amr, host(ip) AS ip, user_agent, auth_time, expires_at, ends_at, last_seen_at
-      FROM sessions WHERE token_hash = ${sha256(token ?? "")}`;
+    const row = await stack.row(
+      Query.table("sessions")
+        .filter(col("token_hash").eq(sha256(token ?? "")))
+        .columns(["id", "user_id", "amr", "ip", "user_agent", "auth_time", "expires_at", "ends_at", "last_seen_at"]),
+    );
     return row as
       | { id: string; user_id: string; amr: string[]; ip: string | null; user_agent: string | null; auth_time: Date; expires_at: Date; ends_at: Date; last_seen_at: Date }
       | undefined;
@@ -207,7 +210,7 @@ describe.skipIf(!enabled)("signing in", () => {
   const auditFor = async (action: string, userId: string | null, ip?: string | null) =>
     (await stack.audit(action)).filter((r) => (userId === null ? r.user_id === null : r.user_id === userId) && (ip === undefined || r.ip === ip));
   const hashOf = async (userId: string): Promise<string> => {
-    const [row] = await stack.db`SELECT password_hash FROM users WHERE id = ${userId}`;
+    const row = (await stack.row(Query.table("users").key([userId]).columns(["password_hash"])))!;
     return row.password_hash;
   };
   const deviceIdOf = (device: string) => b64u(sha256(device)).slice(0, 22);
@@ -241,7 +244,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const user = await stack.user({ username: uname("esc"), totp: true });
       const b = stack.browser();
       await (await b.form("/login", { login: user.username, password: PW })).body?.cancel();
-      await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("disabled_at", now()));
       const res = await b.form("/login/second-factor", { code: await stack.code(user) });
       const html = await expectMessage(res, 403, "Can't sign in", "This account is disabled.", { href: "/login", text: "Back" });
       expect(html).not.toContain("<title>Can't sign in</title>");
@@ -754,7 +757,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("a success clears the account's failure counter", async () => {
       const user = await stack.user({ username: uname("clr") });
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`login:user:${user.id}`}, now(), 4)`;
+      await stack.db.insert(Insert.into("throttle").set("key", `login:user:${user.id}`).set("window_start", now()).set("hits", 4));
       const b = stack.browser();
       expect((await b.form("/login", { login: user.username, password: PW })).status).toBe(303);
       expect(await throttleHits(`login:user:${user.id}`)).toBeNull();
@@ -790,7 +793,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const s = await sessionByToken(b.cookies.get("__Host-auth"));
       expect(s?.user_id).toBe(bob.id);
       expect(s?.id).not.toBe(aliceSid);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${aliceSid}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").key([aliceSid]))).toHaveLength(0);
       const queued = (await stack.outbox("tasks")).filter((e) => e.type === "session.ended" && e.payload.sid === aliceSid);
       expect(queued).toHaveLength(1);
       const event = await stack.http.waitForEvent("tasks", "session.ended", (e) => e.payload.sid === aliceSid);
@@ -803,7 +806,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("a session cookie of a session that no longer counts starts a new session", async () => {
       const user = await stack.user({ username: uname("stale") });
-      const b = await stack.session(user, { expiresIn: "-1 second" });
+      const b = await stack.session(user, { expiresIn: -1 });
       const old = b.sessionId!;
       expect((await b.form("/login", { login: user.username, password: PW })).status).toBe(303);
       expect((await sessionByToken(b.cookies.get("__Host-auth")))?.id).not.toBe(old);
@@ -891,7 +894,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const key = `ip:${b.ip}:login`;
       expect((await b.form("/login", { login: user.username, password: PW })).status).toBe(303);
       expect(await throttleHits(key)).toBe(1);
-      await stack.db`UPDATE throttle SET hits = 29 WHERE key = ${key}`;
+      await stack.db.update(Update.table("throttle").key([key]).set("hits", 29));
       expect((await b.form("/login", { login: user.username, password: "wrong-pw-1" })).status).toBe(401);
       const before = (await stack.audit("login.fail")).length;
       const res = await b.form("/login", { login: user.username, password: PW });
@@ -910,13 +913,13 @@ describe.skipIf(!enabled)("signing in", () => {
     test("per IP: the minutes in the message round up", async () => {
       const b = stack.browser();
       const key = `ip:${b.ip}:login`;
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${key}, now() - interval '14 minutes 50 seconds', 30)`;
+      await stack.db.insert(Insert.into("throttle").set("key", key).set("window_start", now().sub(minutes(14).add(seconds(50)))).set("hits", 30));
       const res = await b.form("/login", { login: "x", password: "y" });
       const retry = Number(res.headers.get("Retry-After"));
       expect(retry).toBeGreaterThan(0);
       expect(retry).toBeLessThanOrEqual(10);
       expect(flashes(await expectPage(res, 429, "Sign in"), "error")).toEqual(["Too many sign-in attempts from your network. Try again in a minute."]);
-      await stack.db`UPDATE throttle SET window_start = now() - interval '12 minutes' WHERE key = ${key}`;
+      await stack.db.update(Update.table("throttle").key([key]).set("window_start", now().sub(minutes(12))));
       const res2 = await b.form("/login", { login: "x", password: "y" });
       expect(Number(res2.headers.get("Retry-After"))).toBeGreaterThan(170);
       expect(flashes(await expectPage(res2, 429, "Sign in"), "error")).toEqual(["Too many sign-in attempts from your network. Try again in 3 minutes."]);
@@ -926,7 +929,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const user = await stack.user({ username: uname("ipw") });
       const b = stack.browser();
       const key = `ip:${b.ip}:login`;
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${key}, now() - interval '901 seconds', 30)`;
+      await stack.db.insert(Insert.into("throttle").set("key", key).set("window_start", now().sub(seconds(901))).set("hits", 30));
       expect((await b.form("/login", { login: user.username, password: PW })).status).toBe(303);
       expect(await throttleHits(key)).toBe(1);
     });
@@ -934,7 +937,7 @@ describe.skipIf(!enabled)("signing in", () => {
     test("per IP: each browser address is counted apart", async () => {
       const user = await stack.user({ username: uname("ipa") });
       const blocked = stack.browser();
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`ip:${blocked.ip}:login`}, now(), 30)`;
+      await stack.db.insert(Insert.into("throttle").set("key", `ip:${blocked.ip}:login`).set("window_start", now()).set("hits", 30));
       expect((await blocked.form("/login", { login: user.username, password: PW })).status).toBe(429);
       expect((await stack.browser().form("/login", { login: user.username, password: PW })).status).toBe(303);
     });
@@ -967,7 +970,7 @@ describe.skipIf(!enabled)("signing in", () => {
       [30, 900, "15 minutes"],
     ])("per account: %i failures wait %i s", async (hits, wait, words) => {
       const user = await stack.user({ username: uname("wait") });
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`login:user:${user.id}`}, now(), ${hits})`;
+      await stack.db.insert(Insert.into("throttle").set("key", `login:user:${user.id}`).set("window_start", now()).set("hits", hits));
       const res = await stack.browser().form("/login", { login: user.username, password: PW });
       const retry = Number(res.headers.get("Retry-After"));
       expect(retry).toBeGreaterThan(wait - 10);
@@ -977,28 +980,28 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("per account: four failures don't wait", async () => {
       const user = await stack.user({ username: uname("four") });
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`login:user:${user.id}`}, now(), 4)`;
+      await stack.db.insert(Insert.into("throttle").set("key", `login:user:${user.id}`).set("window_start", now()).set("hits", 4));
       expect((await stack.browser().form("/login", { login: user.username, password: PW })).status).toBe(303);
     });
 
     test("per account: once the wait has passed one attempt goes through; a failure then waits twice as long", async () => {
       const user = await stack.user({ username: uname("pass") });
       const key = `login:user:${user.id}`;
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${key}, now() - interval '61 seconds', 5)`;
+      await stack.db.insert(Insert.into("throttle").set("key", key).set("window_start", now().sub(seconds(61))).set("hits", 5));
       const b = stack.browser();
       expect((await b.form("/login", { login: user.username, password: "wrong-pw-1" })).status).toBe(401);
       expect(await throttleHits(key)).toBe(6);
       const res = await b.form("/login", { login: user.username, password: PW });
       expect(res.status).toBe(429);
       expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(110);
-      await stack.db`UPDATE throttle SET window_start = now() - interval '121 seconds' WHERE key = ${key}`;
+      await stack.db.update(Update.table("throttle").key([key]).set("window_start", now().sub(seconds(121))));
       expect((await b.form("/login", { login: user.username, password: PW })).status).toBe(303);
       expect(await throttleHits(key)).toBeNull();
     });
 
     test("per account: an unknown account waits alike, under its typed name", async () => {
       const name = uname("ghost");
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`login:name:${name}`}, now(), 6)`;
+      await stack.db.insert(Insert.into("throttle").set("key", `login:name:${name}`).set("window_start", now()).set("hits", 6));
       const res = await stack.browser().form("/login", { login: name.toUpperCase(), password: "wrong-pw-1" });
       expect(Number(res.headers.get("Retry-After"))).toBeGreaterThan(110);
       expect(flashes(await expectPage(res, 429, "Sign in"), "error")).toEqual(["Too many failed attempts. Try again in 2 minutes."]);
@@ -1006,7 +1009,7 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("per account: a known account's count is keyed by its id, not the name typed", async () => {
       const user = await stack.user({ username: uname("keyed") });
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`login:name:${user.username}`}, now(), 9)`;
+      await stack.db.insert(Insert.into("throttle").set("key", `login:name:${user.username}`).set("window_start", now()).set("hits", 9));
       expect((await stack.browser().form("/login", { login: user.username, password: PW })).status).toBe(303);
     });
   });
@@ -1123,7 +1126,7 @@ describe.skipIf(!enabled)("signing in", () => {
     ])("a code for %s: accepted %p", async (_, offset, accepted) => {
       const user = await stack.user({ username: uname("skew"), totp: true });
       const { b } = await toSecondFactor(user);
-      await stack.db`UPDATE totp SET last_step = 0 WHERE user_id = ${user.id}`;
+      await stack.db.update(Update.table("totp").key([user.id]).set("last_step", 0));
       await steadyStep();
       const res = await b.form("/login/second-factor", { code: totp(user.totpSecret!, Date.now(), offset) });
       expect(res.status).toBe(accepted ? 303 : 401);
@@ -1206,7 +1209,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const bad = good === "000000" ? "111111" : "000000";
       for (let i = 0; i < 5; i++) {
         expect((await b.form("/login/second-factor", { code: bad })).status).toBe(401);
-        await stack.db`DELETE FROM throttle WHERE key = ${`login:user:${user.id}`}`;
+        await stack.db.delete(Delete.from("throttle").key([`login:user:${user.id}`]));
       }
       expect((await b.form("/login/second-factor", { code: good })).status).toBe(429);
     });
@@ -1214,7 +1217,7 @@ describe.skipIf(!enabled)("signing in", () => {
     test("an account already waiting refuses the second factor at once", async () => {
       const user = await stack.user({ username: uname("waits"), totp: true });
       const { b } = await toSecondFactor(user);
-      await stack.db`INSERT INTO throttle (key, window_start, hits) VALUES (${`login:user:${user.id}`}, now(), 5)`;
+      await stack.db.insert(Insert.into("throttle").set("key", `login:user:${user.id}`).set("window_start", now()).set("hits", 5));
       const res = await b.form("/login/second-factor", { code: await stack.code(user) });
       await expectMessage(res, 429, "Too many attempts", "Too many wrong codes. Sign in again later.", { href: "/login?return_to=%2Faccount", text: "Sign in" });
     });
@@ -1252,7 +1255,7 @@ describe.skipIf(!enabled)("signing in", () => {
       expect(used[0]!.actor).toBe(user.id);
       expect(used[0]!.ip).toBe(b.ip);
       expect(used[0]!.detail).toEqual({});
-      const rows: { code_hash: Buffer; used_at: Date | null }[] = await stack.db`SELECT code_hash, used_at FROM recovery_codes WHERE user_id = ${user.id}`;
+      const rows = (await stack.rows(Query.table("recovery_codes").range(KeyRange.eq([user.id])).columns(["code_hash", "used_at"]))) as { code_hash: Buffer; used_at: Date | null }[];
       const canonical = code.replace(/-/g, "");
       expect(rows.find((r) => Buffer.from(r.code_hash).equals(sha256(canonical)))?.used_at).not.toBeNull();
       expect(rows.filter((r) => r.used_at === null)).toHaveLength(1);
@@ -1271,7 +1274,7 @@ describe.skipIf(!enabled)("signing in", () => {
       expect((await b.form("/login/second-factor", { code: "aaaa-bbbb-cccc-dddd-eeee-ffff" })).status).toBe(401);
       expect((await b.form("/login/second-factor", { code: "aaaa-bbbb-cccc-dddd-eeee-fff1" })).status).toBe(401);
       expect(await auditFor("login.mfa_fail", user.id)).toHaveLength(3);
-      const [left] = await stack.db`SELECT count(*)::int AS n FROM recovery_codes WHERE user_id = ${other.id} AND used_at IS NULL`;
+      const left = (await stack.row(Query.table("recovery_codes").range(KeyRange.eq([other.id])).filter(col("used_at").isNull()).select("n", count())))!;
       expect(left.n).toBe(1);
     });
 
@@ -1483,7 +1486,7 @@ describe.skipIf(!enabled)("signing in", () => {
       expect(s?.amr).toEqual(["swk", "user", "mfa"]);
       expect(s?.ip).toBe(b.ip);
       expect(s?.user_agent).toBe(ua);
-      const [row] = await stack.db`SELECT sign_count, last_used_at FROM passkeys WHERE id = ${pk}`;
+      const row = (await stack.row(Query.table("passkeys").key([pk]).columns(["sign_count", "last_used_at"])))!;
       expect(Number(row.sign_count)).toBe(2);
       expect(Math.abs(new Date(row.last_used_at).getTime() - Date.now())).toBeLessThan(60_000);
       const ok = await auditFor("login.ok", user.id);
@@ -1499,7 +1502,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const pk = await register(user, a);
       expect((await signInWith(a)).res.status).toBe(200);
       expect((await signInWith(a)).res.status).toBe(200);
-      const [row] = await stack.db`SELECT sign_count FROM passkeys WHERE id = ${pk}`;
+      const row = (await stack.row(Query.table("passkeys").key([pk]).columns(["sign_count"])))!;
       expect(Number(row.sign_count)).toBe(0);
     });
 
@@ -1512,7 +1515,7 @@ describe.skipIf(!enabled)("signing in", () => {
         const { b, res } = await signInWith(a, { counter });
         await expectRefused(b, res);
       }
-      const [row] = await stack.db`SELECT sign_count FROM passkeys WHERE id = ${pk}`;
+      const row = (await stack.row(Query.table("passkeys").key([pk]).columns(["sign_count"])))!;
       expect(Number(row.sign_count)).toBe(2);
       expect((await signInWith(a, { counter: 3 })).res.status).toBe(200);
     });
@@ -1668,7 +1671,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const user = await stack.user({ username: uname("pkdis") });
       const a = new SoftAuthenticator();
       await register(user, a);
-      await stack.db`UPDATE users SET disabled_at = now() WHERE id = ${user.id}`;
+      await stack.db.update(Update.table("users").key([user.id]).set("disabled_at", now()));
       const { b, res } = await signInWith(a);
       await expectRefused(b, res);
     });
@@ -1822,7 +1825,7 @@ describe.skipIf(!enabled)("signing in", () => {
       // Refused sign-ins count too.
       await (await finish(b, {})).body?.cancel();
       expect(await throttleHits(key)).toBe(3);
-      await stack.db`UPDATE throttle SET hits = 30 WHERE key = ${key}`;
+      await stack.db.update(Update.table("throttle").key([key]).set("hits", 30));
       const before = (await stack.audit("login.fail")).length;
       const opts2 = await begin(b);
       const session = b.cookies.get("__Host-auth");
@@ -1835,7 +1838,7 @@ describe.skipIf(!enabled)("signing in", () => {
       expect(b.cookies.get("__Host-auth")).toBe(session);
       expect((await stack.audit("login.fail")).length).toBe(before);
       // The challenge was not spent: once the window passes, it still works.
-      await stack.db`UPDATE throttle SET window_start = now() - interval '901 seconds' WHERE key = ${key}`;
+      await stack.db.update(Update.table("throttle").key([key]).set("window_start", now().sub(seconds(901))));
       expect((await finish(b, { response: a.get(opts2, ORIGIN()) })).status).toBe(200);
     });
 
@@ -1848,7 +1851,7 @@ describe.skipIf(!enabled)("signing in", () => {
       const old = b.sessionId!;
       const opts = await begin(b);
       expect((await finish(b, { response: a.get(opts, ORIGIN()) })).status).toBe(200);
-      expect(await stack.db`SELECT 1 FROM sessions WHERE id = ${old}`).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").key([old]))).toHaveLength(0);
       expect((await sessionByToken(b.cookies.get("__Host-auth")))?.user_id).toBe(bob.id);
     });
   });
@@ -1866,8 +1869,8 @@ describe.skipIf(!enabled)("signing in", () => {
     });
 
     test.each([
-      ["expired", { expiresIn: "-1 second" }, {}],
-      ["past its absolute end", { endsIn: "-1 second" }, {}],
+      ["expired", { expiresIn: -1 }, {}],
+      ["past its absolute end", { endsIn: -1 }, {}],
       ["of a disabled user", {}, { disabled: true }],
     ])("a session %s counts as signed out", async (_, session, userOpts) => {
       const user = await stack.user({ username: uname("gone"), access: { auth: "admin" }, ...userOpts });
@@ -1879,7 +1882,7 @@ describe.skipIf(!enabled)("signing in", () => {
     test("an ended (deleted) session counts as signed out", async () => {
       const user = await stack.user({ username: uname("ended") });
       const b = await stack.session(user);
-      await stack.db`DELETE FROM sessions WHERE id = ${b.sessionId}`;
+      await stack.db.delete(Delete.from("sessions").key([b.sessionId!]));
       expect((await b.get("/account")).status).toBe(302);
     });
 
@@ -1920,25 +1923,25 @@ describe.skipIf(!enabled)("signing in", () => {
 
     test("a stale session is kept alive by a page view, up to its absolute end", async () => {
       const user = await stack.user({ username: uname("touch") });
-      const b = await stack.session(user, { expiresIn: "1 hour" });
-      await stack.db`UPDATE sessions SET last_seen_at = now() - interval '2 minutes' WHERE id = ${b.sessionId}`;
+      const b = await stack.session(user, { expiresIn: 3600 });
+      await stack.db.update(Update.table("sessions").key([b.sessionId!]).set("last_seen_at", now().sub(minutes(2))));
       expect((await b.get("/account")).status).toBe(200);
-      const [row] = await stack.db`SELECT expires_at, last_seen_at FROM sessions WHERE id = ${b.sessionId}`;
+      const row = (await stack.row(Query.table("sessions").key([b.sessionId!]).columns(["expires_at", "last_seen_at"])))!;
       expect(Math.abs(new Date(row.expires_at).getTime() - (Date.now() + 7 * 86400_000))).toBeLessThan(60_000);
       expect(Math.abs(new Date(row.last_seen_at).getTime() - Date.now())).toBeLessThan(60_000);
 
-      const capped = await stack.session(user, { expiresIn: "1 hour", endsIn: "1 day" });
-      await stack.db`UPDATE sessions SET last_seen_at = now() - interval '2 minutes' WHERE id = ${capped.sessionId}`;
+      const capped = await stack.session(user, { expiresIn: 3600, endsIn: 86400 });
+      await stack.db.update(Update.table("sessions").key([capped.sessionId!]).set("last_seen_at", now().sub(minutes(2))));
       expect((await capped.get("/account")).status).toBe(200);
-      const [c] = await stack.db`SELECT expires_at = ends_at AS same FROM sessions WHERE id = ${capped.sessionId}`;
+      const c = (await stack.row(Query.table("sessions").key([capped.sessionId!]).select("same", col("expires_at").eq(col("ends_at")))))!;
       expect(c.same).toBe(true);
     });
 
     test("a session seen in the last minute is not extended", async () => {
       const user = await stack.user({ username: uname("fresh") });
-      const b = await stack.session(user, { expiresIn: "1 hour" });
+      const b = await stack.session(user, { expiresIn: 3600 });
       expect((await b.get("/account")).status).toBe(200);
-      const [row] = await stack.db`SELECT expires_at FROM sessions WHERE id = ${b.sessionId}`;
+      const row = (await stack.row(Query.table("sessions").key([b.sessionId!]).columns(["expires_at"])))!;
       expect(new Date(row.expires_at).getTime()).toBeLessThan(Date.now() + 2 * 3600_000);
     });
   });

@@ -14,12 +14,13 @@ use crate::audit::{audit, Audit};
 use crate::clients::{retire_old_client_secrets, rotate_client_secret};
 use crate::emails::{activation_email, reset_email, security_notice};
 use crate::error::Error;
+use crate::factors::clear_factors;
 use crate::imports::{import_api_keys, import_users};
 use crate::keys::rotate_keys;
 use crate::mail::{MailMessage, Mailer};
-use crate::migrate::migrate;
 use crate::registry::lock_client;
 use crate::rekey::{encryption_status, reencrypt};
+use crate::schema::migrate;
 use crate::sessions::end_user_sessions;
 use crate::tokens::{issue_token, Purpose};
 use crate::users::{check_email, check_name, check_username, find_user_by_login, insert_user, set_disabled, NewUser, UserRow};
@@ -56,7 +57,7 @@ fn help() -> String {
       Adds an app's existing API keys from JSON Lines: {{\"owner\" (sub or username), \"sha256\",
       \"scopes\", \"name\"?, \"expires_at\"?, \"revoked_at\"?, \"created_at\"?, \"last_used_at\"?}}.
       Both imports check every line first and write all or nothing; - reads standard input.
-  migrate                        Applies pending migrations (the server does this at start).
+  migrate                        Brings the schema up to date (the server does this at start).
 "
     )
 }
@@ -246,9 +247,7 @@ impl Cli {
                 let tx = app.begin().await?;
                 let work = async {
                     let q = tx.q();
-                    q.execute("DELETE FROM totp WHERE user_id = $1", &[&user.id]).await?;
-                    q.execute("DELETE FROM passkeys WHERE user_id = $1", &[&user.id]).await?;
-                    q.execute("DELETE FROM recovery_codes WHERE user_id = $1", &[&user.id]).await?;
+                    clear_factors(q, &user.id).await?;
                     end_user_sessions(q, app, &user.id, None).await?;
                     audit(q, Audit::new(Some(ACTOR), "mfa.cleared").user(Some(&user.id))).await
                 }
@@ -331,7 +330,7 @@ impl Cli {
             }
 
             (Some("encryption"), Some("status")) => {
-                for c in encryption_status(&app.pool, &app.crypt).await? {
+                for c in encryption_status(&app.client, &app.crypt).await? {
                     let mut counts: Vec<String> = c.by_version.iter().map(|(v, n)| format!("v{v}: {n}")).collect();
                     // A value with no version prefix names no key at all.
                     if c.unversioned > 0 {
@@ -347,7 +346,7 @@ impl Cli {
 
             (Some("encryption"), Some("reencrypt")) => {
                 let version = app.crypt.version();
-                let results = reencrypt(&app.pool, &app.crypt).await?;
+                let results = reencrypt(&app.client, &app.crypt).await?;
                 let failed: Vec<String> = results.iter().flat_map(|r| r.failed.iter().map(|id| format!("{}: {id}", r.label))).collect();
                 for r in &results {
                     self.out(&format!("{}: {} rewritten under v{version}, {} already were", r.label, r.rewritten, r.current));
@@ -400,8 +399,8 @@ impl Cli {
             }
 
             (Some("migrate"), _) => {
-                migrate(&app.pool, |line| self.out(line)).await?;
-                self.out("migrations are up to date");
+                migrate(&app.client, |line| self.out(line)).await?;
+                self.out("the schema is up to date");
                 Ok(0)
             }
 
@@ -421,21 +420,21 @@ pub async fn main(argv: &[String]) -> u8 {
             return 1;
         }
     };
-    let (pool, mailer) = match (crate::db::connect(&config.database_url), Mailer::new(config.smtp.clone(), &config.email_from)) {
-        (Ok(pool), Ok(mailer)) => (pool, mailer),
+    let (client, mailer) = match (crate::db::connect(&config.database_url), Mailer::new(config.smtp.clone(), &config.email_from)) {
+        (Ok(client), Ok(mailer)) => (client, mailer),
         _ => {
             eprintln!("invalid configuration");
             return 1;
         }
     };
-    let app = App::new(config, pool, mailer.clone(), true);
+    let app = App::new(config, client, mailer.clone(), true);
     let cli = Cli { app: app.clone(), mailer };
     let outcome: std::result::Result<u8, Failure> = async {
         // Before any command but help and migrate: the schema, and a signing
         // key that is due, as the server sees to at start.
         if !matches!(argv.first().map(String::as_str), Some("migrate" | "help") | None) {
-            migrate(&app.pool, |_| {}).await?;
-            rotate_keys(&app.pool, &app.crypt).await?;
+            migrate(&app.client, |_| {}).await?;
+            rotate_keys(&app.client, &app.crypt).await?;
         }
         let args = match parse(argv) {
             Ok(args) => args,
@@ -466,6 +465,6 @@ pub async fn main(argv: &[String]) -> u8 {
     // push to the monitor gives up after two tries of five seconds, and the
     // webhook after five seconds.
     app.drain_alerts().await;
-    app.pool.close();
+    app.client.close();
     code
 }
