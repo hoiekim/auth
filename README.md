@@ -90,7 +90,7 @@ deployment.
 | `AUDIT_RETENTION_DAYS` | no | `365` | Days of audit log kept |
 | `ALLOW_ACCOUNT_DELETION` | no | `false` | Whether people may delete their own accounts |
 | `ALERT_WEBHOOK_URL` | no | — | Webhook that receives alerts as `{"text": …}`; with a monitor set, only those the monitor can't take |
-| `MONITOR_EVENTS_URL` | no | — | A monitor's events endpoint, which takes each alert first as a JSON event (`docs/DESIGN.md` §11); one it doesn't take, a `503` or `429` for its limits included, goes to `ALERT_WEBHOOK_URL` |
+| `MONITOR_EVENTS_URL` | no | — | A monitor's events endpoint, one that reads an event's `threshold` (`docs/DEPLOYMENT.md` §2), which takes each alert first as a JSON event (`docs/DESIGN.md` §11); one it doesn't take, a `503` or `429` for its limits included, goes to `ALERT_WEBHOOK_URL` |
 | `MONITOR_EVENTS_TOKEN` | with `MONITOR_EVENTS_URL` | — | The bearer token the monitor knows this deployment by, minted on its side (`openssl rand -hex 32`) |
 | `BREACHED_PASSWORDS_URL` | no | `https://api.pwnedpasswords.com/range` | The range API the breached-password check asks, for a deployment that mirrors it |
 | `TEST_DATABASE_URL` | tests only | — | The administrator's URL of a hoie-database server the tests make databases on, `database://:<admin password>@host:5454`; each test stack makes and drops one of its own, and they skip without it |
