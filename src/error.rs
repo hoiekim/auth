@@ -58,6 +58,13 @@ impl Error {
         e.code == hoie_database_client::ErrorCode::UniqueViolation && index.is_none_or(|i| e.violates(i))
     }
 
+    /// Whether the failure is a transient loss of reachability to the
+    /// database (a dropped connection or a restarting server), as opposed to
+    /// a query, schema, credential or storage error.
+    pub fn is_transient_db(&self) -> bool {
+        matches!(self, Error::Db(e) if matches!(e.code, hoie_database_client::ErrorCode::Connection | hoie_database_client::ErrorCode::Unavailable))
+    }
+
     pub fn http_status(&self) -> Option<u16> {
         match self {
             Error::Http(e) => Some(e.status),

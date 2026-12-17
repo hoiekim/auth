@@ -1,8 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
+import net from "node:net";
 import { col, IndexDef, Insert, now, Query, seconds, Update } from "@hoie/database-client";
 import { expectViolation } from "./contract";
-import { b64u, backChannel, Browser, defaultServices, enabled, MONITOR, MONITOR_TOKEN, newId, sha256, signInTo, Stack, waitFor, type ServerProcess, type TestUser } from "./harness";
+import { b64u, backChannel, Browser, checked, defaultServices, enabled, MONITOR, MONITOR_TOKEN, newId, sha256, signInTo, Stack, TEST_DATABASE_URL, waitFor, type ServerProcess, type TestUser } from "./harness";
 
 // Alerts pushed to a monitor's events endpoint (docs/DESIGN.md §11,
 // docs/DEPLOYMENT.md §3): the event each alert becomes, its token and id,
@@ -483,5 +484,105 @@ describe.skipIf(!enabled)("the alerts a monitored server raises", () => {
       fields: { method: "GET", route: "v1.me", error: thrown },
       threshold: ">0",
     });
+  });
+
+  test("outbox transient database outage: brief drop logs without alerting, recovery resets, sustained outage alerts after 10 s", async () => {
+    const upstream = new URL(TEST_DATABASE_URL!);
+    let down = false;
+    const sockets = new Set<net.Socket>();
+    const track = (socket: net.Socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      return socket;
+    };
+    const proxy = net.createServer((client) => {
+      if (down) {
+        client.destroy();
+        return;
+      }
+      const target = track(net.connect(Number(upstream.port || 5454), upstream.hostname));
+      track(client);
+      client.pipe(target);
+      target.pipe(client);
+      client.on("close", () => target.destroy());
+      target.on("close", () => client.destroy());
+    });
+    await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
+    const proxyPort = (proxy.address() as net.AddressInfo).port;
+    const cut = () => {
+      down = true;
+      for (const s of sockets) s.destroy();
+    };
+    const restore = () => {
+      down = false;
+    };
+
+    const title = "outbox delivery failed: DatabaseError";
+    const beforePushes = stack.http.pushesOf(title).length;
+    const beforeAlerts = stack.alerts.filter((a) => a === `auth: ${title}`).length;
+    const copy = await stack.spawn({
+      env: {
+        DATABASE_URL: `database://${stack.database}:${stack.databasePassword}@127.0.0.1:${proxyPort}`,
+      },
+    });
+    try {
+      await copy.ready();
+
+      // Brief outage (~2-3 failed ticks): logged on every tick, no alert pushed.
+      cut();
+      await waitFor(() => copy.logs.filter((l) => l === title).length >= 2, "two outbox error log lines", 8000);
+      expect(stack.http.pushesOf(title).slice(beforePushes)).toEqual([]);
+      expect(stack.alerts.filter((a) => a === `auth: ${title}`).slice(beforeAlerts)).toEqual([]);
+
+      // Recovery: DB answers again and clean outbox ticks reset the grace window.
+      restore();
+      await waitFor(async () => (await checked(`${copy.url}/healthz`)).status === 200, "healthy after reconnect", 8000);
+      await Bun.sleep(2200);
+      expect(stack.http.pushesOf(title).slice(beforePushes)).toEqual([]);
+
+      // Sustained outage past the 10-second grace window: alerts once elapsed.
+      const secondCut = Date.now();
+      cut();
+      const push = await waitFor(() => stack.http.pushesOf(title)[beforePushes], "sustained outbox outage alert", 20_000);
+      const elapsed = Date.now() - secondCut;
+      expect(elapsed).toBeGreaterThanOrEqual(9_000);
+      expect(JSON.parse(push.body)).toEqual({
+        id: expect.stringMatching(ALERT_ID),
+        kind: "job.failed",
+        severity: "error",
+        title,
+        key: "job:outbox:DatabaseError",
+        fields: { job: "outbox", error: "DatabaseError" },
+        threshold: ">0",
+      });
+    } finally {
+      restore();
+      await copy.stop();
+      for (const s of sockets) s.destroy();
+      await new Promise<void>((done) => proxy.close(() => done()));
+    }
+  });
+
+  test("outbox non-transient database error: alerts on the first failed tick without waiting for grace", async () => {
+    const title = "outbox delivery failed: DatabaseError";
+    const before = stack.http.pushesOf(title).length;
+    const started = Date.now();
+    await stack.db.dropIndex("outbox", "outbox_pending");
+    try {
+      const push = await waitFor(() => stack.http.pushesOf(title)[before], "immediate non-transient outbox alert", 5000);
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(JSON.parse(push.body)).toEqual({
+        id: expect.stringMatching(ALERT_ID),
+        kind: "job.failed",
+        severity: "error",
+        title,
+        key: "job:outbox:DatabaseError",
+        fields: { job: "outbox", error: "DatabaseError" },
+        threshold: ">0",
+      });
+    } finally {
+      await stack.db.createIndex("outbox", new IndexDef("outbox_pending").on(["next_attempt_at"]).filter(col("delivered_at").isNull().and(col("failed_at").isNull())));
+    }
   });
 });
