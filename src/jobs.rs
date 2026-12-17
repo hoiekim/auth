@@ -1,7 +1,7 @@
 //! Background work. Every copy runs it; the database decides who does what,
 //! so nothing depends on which copy is up (docs/DESIGN.md §8).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hoie_database_client::{col, days, hours, now, Client, Delete, Expr};
 use tokio::sync::watch;
@@ -39,7 +39,30 @@ pub async fn housekeep(client: &Client, audit_retention_days: i32) -> Result<boo
 }
 
 const OUTBOX_EVERY: Duration = Duration::from_millis(1000);
+const OUTBOX_DB_GRACE: Duration = Duration::from_secs(10);
 const HOURLY: Duration = Duration::from_secs(60 * 60);
+
+/// Holds off alerting on consecutive transient database reachability failures
+/// during brief database restarts while still logging each failed tick.
+#[derive(Default)]
+struct TransientGrace {
+    since: Option<Instant>,
+}
+
+impl TransientGrace {
+    fn ok(&mut self) {
+        self.since = None;
+    }
+
+    fn should_alert(&mut self, transient: bool, tick_started: Instant, now: Instant, grace: Duration) -> bool {
+        if !transient {
+            self.since = None;
+            return true;
+        }
+        let since = *self.since.get_or_insert(tick_started);
+        now.saturating_duration_since(since) >= grace
+    }
+}
 
 pub struct Jobs {
     stop: watch::Sender<bool>,
@@ -63,14 +86,24 @@ pub fn start_jobs(app: &App) -> Jobs {
     let outbox = tokio::spawn(async move {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + OUTBOX_EVERY, OUTBOX_EVERY);
         tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut grace = TransientGrace::default();
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = outbox_stop.changed() => return,
             }
-            if let Err(e) = deliver_due(&outbox_app, 20).await {
-                let alert = Alert::server_error("job.failed", format!("job:outbox:{}", e.name()), format!("outbox delivery failed: {}", e.name()));
-                outbox_app.error(alert.field("job", "outbox").field("error", e.name()));
+            let started = Instant::now();
+            match deliver_due(&outbox_app, 20).await {
+                Ok(_) => grace.ok(),
+                Err(e) => {
+                    let reason = format!("outbox delivery failed: {}", e.name());
+                    if grace.should_alert(e.is_transient_db(), started, Instant::now(), OUTBOX_DB_GRACE) {
+                        let alert = Alert::server_error("job.failed", format!("job:outbox:{}", e.name()), reason);
+                        outbox_app.error(alert.field("job", "outbox").field("error", e.name()));
+                    } else {
+                        outbox_app.log(&reason);
+                    }
+                }
             }
         }
     });
@@ -98,4 +131,86 @@ pub fn start_jobs(app: &App) -> Jobs {
     });
 
     Jobs { stop, tasks: vec![outbox, hourly] }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::{Error, HttpError};
+    use hoie_database_client::{DbError, ErrorCode};
+
+    #[test]
+    fn transient_grace_holds_brief_outage_then_alerts() {
+        let mut grace = TransientGrace::default();
+        let t0 = Instant::now();
+        assert!(!grace.should_alert(true, t0, t0 + Duration::from_millis(5), OUTBOX_DB_GRACE));
+        assert!(!grace.should_alert(true, t0 + Duration::from_secs(1), t0 + Duration::from_secs(1) + Duration::from_millis(5), OUTBOX_DB_GRACE));
+        assert!(!grace.should_alert(true, t0 + Duration::from_secs(9), t0 + Duration::from_millis(9_999), OUTBOX_DB_GRACE));
+        assert!(grace.should_alert(true, t0 + Duration::from_secs(10), t0 + Duration::from_secs(10), OUTBOX_DB_GRACE));
+        assert!(grace.should_alert(true, t0 + Duration::from_secs(11), t0 + Duration::from_secs(11), OUTBOX_DB_GRACE));
+    }
+
+    #[test]
+    fn transient_grace_resets_after_recovery() {
+        let mut grace = TransientGrace::default();
+        let t0 = Instant::now();
+        assert!(!grace.should_alert(true, t0, t0 + Duration::from_secs(9), OUTBOX_DB_GRACE));
+        grace.ok();
+        let t1 = t0 + Duration::from_secs(12);
+        assert!(!grace.should_alert(true, t1, t1 + Duration::from_secs(2), OUTBOX_DB_GRACE));
+        assert!(grace.should_alert(true, t1 + Duration::from_secs(10), t1 + Duration::from_secs(10), OUTBOX_DB_GRACE));
+    }
+
+    #[test]
+    fn transient_grace_alerts_at_once_when_single_tick_exceeds_grace() {
+        let mut grace = TransientGrace::default();
+        let t0 = Instant::now();
+        assert!(grace.should_alert(true, t0, t0 + OUTBOX_DB_GRACE, OUTBOX_DB_GRACE));
+    }
+
+    #[test]
+    fn transient_grace_alerts_at_once_for_non_transient_errors_and_clears_clock() {
+        let mut grace = TransientGrace::default();
+        let t0 = Instant::now();
+        assert!(!grace.should_alert(true, t0, t0 + Duration::from_secs(8), OUTBOX_DB_GRACE));
+        assert!(grace.should_alert(false, t0 + Duration::from_secs(9), t0 + Duration::from_secs(9), OUTBOX_DB_GRACE));
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!grace.should_alert(true, t1, t1 + Duration::from_secs(1), OUTBOX_DB_GRACE));
+    }
+
+    #[test]
+    fn only_connection_and_unavailable_db_errors_are_transient() {
+        for code in [ErrorCode::Connection, ErrorCode::Unavailable] {
+            assert!(Error::Db(DbError::new(code, "transient")).is_transient_db(), "{code:?} should be transient");
+        }
+        for code in [
+            ErrorCode::UniqueViolation,
+            ErrorCode::ForeignKeyViolation,
+            ErrorCode::NotNullViolation,
+            ErrorCode::CheckViolation,
+            ErrorCode::TypeMismatch,
+            ErrorCode::NotFound,
+            ErrorCode::AlreadyExists,
+            ErrorCode::InvalidRequest,
+            ErrorCode::KeyTooLong,
+            ErrorCode::LockTimeout,
+            ErrorCode::Timeout,
+            ErrorCode::TransactionAborted,
+            ErrorCode::AccessDenied,
+            ErrorCode::ProtocolMismatch,
+            ErrorCode::Io,
+            ErrorCode::Corrupt,
+            ErrorCode::Internal,
+            ErrorCode::Arithmetic,
+            ErrorCode::OutOfRange,
+            ErrorCode::Conflict,
+            ErrorCode::NotPrepared,
+            ErrorCode::Unmet,
+        ] {
+            assert!(!Error::Db(DbError::new(code, "non-transient")).is_transient_db(), "{code:?} should not be transient");
+        }
+        assert!(!Error::Http(HttpError::new(500, "server_error", "err")).is_transient_db());
+        assert!(!Error::UnreadableKey("k1".into()).is_transient_db());
+        assert!(!Error::Other("Error").is_transient_db());
+    }
 }
