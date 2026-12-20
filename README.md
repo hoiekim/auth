@@ -94,7 +94,6 @@ deployment.
 | `MONITOR_EVENTS_TOKEN` | with `MONITOR_EVENTS_URL` | — | The bearer token the monitor knows this deployment by, minted on its side (`openssl rand -hex 32`) |
 | `BREACHED_PASSWORDS_URL` | no | `https://api.pwnedpasswords.com/range` | The range API the breached-password check asks, for a deployment that mirrors it |
 | `TEST_DATABASE_URL` | tests only | — | The administrator's URL of a hoie-database server the tests make databases on, `database://:<admin password>@host:5454`; each test stack makes and drops one of its own, and they skip without it |
-| `TEST_POSTGRES_URL` | tests only | — | A Postgres the cutover script's test (`scripts/migrate-from-postgres.test.ts`) makes a schema in; skipped without it |
 
 ## Development
 

@@ -12,9 +12,7 @@ TEST_DATABASE_URL=database://:<admin password>@localhost:5454 bun test conforman
 
 `TEST_DATABASE_URL` is the administrator's URL of a hoie-database server
 (it names no database): every file skips without it, and each `Stack` makes
-a database of its own on it and drops it after. `TEST_POSTGRES_URL` adds the
-cutover script's copy from Postgres (`scripts/migrate-from-postgres.test.ts`),
-skipped without it. `AUTH_BIN` runs another binary in place of
+a database of its own on it and drops it after. `AUTH_BIN` runs another binary in place of
 `target/release/auth`. `bunfig.toml` preloads `preload.ts`, which fails a
 test for what the header guard and the fakes below found during it.
 `harness.ts` has the rest: `Stack` (a server with its own database, SMTP
