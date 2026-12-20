@@ -703,10 +703,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
           message: "You don't have access to notes. Ask an administrator for access.",
           links: [{ href: "/account", text: "Your account" }],
         });
-        const codes = Query.table("sessions")
+        const codes = Query.table("sessions").planned()
           .alias("s")
           .index("sessions_user", KeyRange.eq([u.id]))
-          .join(Query.table("auth_codes").alias("a").index("auth_codes_session", KeyRange.eq([col("s.id")])))
+          .join(Query.table("auth_codes").planned().alias("a").index("auth_codes_session", KeyRange.eq([col("s.id")])))
           .columns(["a.code_hash"]);
         expect(await stack.rows(codes)).toHaveLength(0);
         expect(await stack.rows(Query.table("access").key([u.id, "notes"]))).toHaveLength(0);
@@ -866,10 +866,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
       // Stored hashed, bound to the SSO session and ending with it.
       const rt = await stack.row(
-        Query.table("refresh_tokens")
+        Query.table("refresh_tokens").planned()
           .alias("r")
           .key([sha256(body.refresh_token)])
-          .join(Query.table("sessions").alias("s").key([col("r.session_id")]))
+          .join(Query.table("sessions").planned().alias("s").key([col("r.session_id")]))
           .columns(["r.family_id", "r.session_id", "r.user_id", "r.client_id", "r.rotated_at", "r.revoked_at"])
           .select("with_session", col("r.expires_at").eq(col("s.ends_at"))),
       );

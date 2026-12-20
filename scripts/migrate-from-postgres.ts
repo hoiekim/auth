@@ -415,7 +415,7 @@ async function copyTable(source: Source, target: Db, table: Table, io: Output, x
 async function targetDigest(target: Db, table: Table): Promise<Digest> {
   const digest = new Digest();
   const names = table.columns.map((c) => c.name);
-  for (const row of await target.query(Query.table(table.name).columns(names))) digest.add(names.map((n) => row.get(n)));
+  for (const row of await target.query(Query.table(table.name).whole().columns(names))) digest.add(names.map((n) => row.get(n)));
   return digest;
 }
 
@@ -736,7 +736,7 @@ export async function sync(source: Source, target: Db, state: State, io: Output)
     const { after, changes } = read.get(table.name)!;
     let count = 0;
     let same = true;
-    for (const row of await target.query(Query.table(table.name).columns(table.primaryKey))) {
+    for (const row of await target.query(Query.table(table.name).whole().columns(table.primaryKey))) {
       count += 1;
       if (!after.has(keyOf(table.primaryKey.map((k) => row.get(k))))) same = false;
     }

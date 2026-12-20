@@ -370,14 +370,14 @@ describe.skipIf(!enabled || !TEST_POSTGRES_URL)("a copy from Postgres", () => {
     expect((await stack.row(Query.table("users").key([bot])))!.owner_id).toBe(owner);
     expect((await stack.db.queryOne(Query.table("totp").key([alice]).columns(["last_step"]))).bigint("last_step")).toBe(9007199254740993n);
     expect((await stack.row(Query.table("sessions").key([sessionId])))!).toMatchObject({ ip: "2001:db8::1", amr: ["pwd", "otp", "mfa"], user_agent: "Firefox" });
-    expect((await stack.rows(Query.table("audit"))).map((r) => [r.id, r.ip, r.detail])).toEqual([
+    expect((await stack.rows(Query.table("audit").whole())).map((r) => [r.id, r.ip, r.detail])).toEqual([
       [7, "192.0.2.1", { a: { y: null, z: [1, 2.5] }, b: 1 }],
       [42, null, {}],
     ]);
     expect((await stack.row(Query.table("refresh_tokens").key([sha256("r1")])))!.amr).toEqual([]);
     expect((await stack.row(Query.table("services").key(["notes"])))!).toMatchObject({ roles: ["reader", "admin"], mfa_roles: ["admin"], manages_own_members: true, held: true, app_password_scopes: [] });
     expect((await stack.row(Query.table("services_revision").key([true])))!.revision).toBe(7);
-    expect((await stack.rows(Query.table("signing_keys")))[0]!.public_jwk).toEqual(jwk);
+    expect((await stack.rows(Query.table("signing_keys").whole()))[0]!.public_jwk).toEqual(jwk);
   });
 
   test("a second run writes nothing and checks the same", async () => {
@@ -516,7 +516,7 @@ describe.skipIf(!enabled || !TEST_POSTGRES_URL)("a copy in two phases", () => {
       const rows = (await c.pg.unsafe(`SELECT ${t.columns.map((col) => sourceExpression(t.name, col)).join(", ")} FROM "${t.name}"`)) as Record<string, unknown>[];
       for (const row of rows) from.add(t.columns.map((col) => targetValue(col, row[col.name])));
       const to = new Digest();
-      for (const row of await c.stack.db.query(Query.table(t.name))) to.add(t.columns.map((col) => row.get(col.name)));
+      for (const row of await c.stack.db.query(Query.table(t.name).whole())) to.add(t.columns.map((col) => row.get(col.name)));
       if (from.count !== to.count || from.value !== to.value) out.push(`${t.name}: ${from.count} rows in Postgres, ${to.count} in hoie-database`);
     }
     return out;
@@ -754,7 +754,7 @@ describe.skipIf(!enabled || !TEST_POSTGRES_URL)("a copy in two phases", () => {
       });
       expect(existsSync(c.state)).toBe(false);
       expect(existsSync(`${c.state}.tmp`)).toBe(false);
-      const counts = await Promise.all((await c.stack.db.describe()).map(async (t) => [t.name, (await c.stack.db.query(Query.table(t.name))).length] as const));
+      const counts = await Promise.all((await c.stack.db.describe()).map(async (t) => [t.name, (await c.stack.db.query(Query.table(t.name).whole())).length] as const));
       expect(counts.filter(([, n]) => n > 0)).toEqual([["services_revision", 1]]);
       expect((await c.stack.row(Query.table("services_revision").key([true])))!.revision).toBe(0);
     } finally {
@@ -765,7 +765,7 @@ describe.skipIf(!enabled || !TEST_POSTGRES_URL)("a copy in two phases", () => {
   // The target's tables that hold rows: only the row its schema starts with
   // when nothing was copied.
   const filled = async (c: Cutover) =>
-    (await Promise.all((await c.stack.db.describe()).map(async (t) => [t.name, (await c.stack.db.query(Query.table(t.name))).length] as const))).filter(([, n]) => n > 0);
+    (await Promise.all((await c.stack.db.describe()).map(async (t) => [t.name, (await c.stack.db.query(Query.table(t.name).whole())).length] as const))).filter(([, n]) => n > 0);
 
   test("rows with NULL in a column the target requires stop live before it writes anything, each column named", async () => {
     const c = await cutover();
