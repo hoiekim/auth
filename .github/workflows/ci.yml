@@ -36,24 +36,8 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 15
-      # Only for the cutover's copy from Postgres
-      # (scripts/migrate-from-postgres.test.ts): it goes when the script does.
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: auth
-          POSTGRES_PASSWORD: auth
-          POSTGRES_DB: auth
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U auth -d auth"
-          --health-interval 2s
-          --health-timeout 5s
-          --health-retries 15
     env:
       TEST_DATABASE_URL: database://:auth@localhost:5454
-      TEST_POSTGRES_URL: postgres://auth:auth@localhost:5432/auth
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
@@ -81,8 +65,8 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      # Every conformance file, the server just built under test, the
-      # client's tests and the cutover script's.
+      # Every conformance file, the server just built under test, and the
+      # client's tests.
       - name: Test
         run: bun test
 
