@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use hoie_database_client::{col, days, now, Client, Delete, Insert, Query, Timestamp, Update};
 
 use crate::crypto::{random, sha256, Encrypter};
-use crate::db::{Columns, Tx, Q};
+use crate::db::{to_db_json, Columns, Tx, Q};
 use crate::error::{Error, Result};
 use crate::jwt::Signer;
 use crate::util::{b64url, from_b64};
@@ -83,6 +83,7 @@ impl KeyStore {
         let rows = q
             .query(
                 Query::table("signing_keys")
+                    .whole()
                     .filter(col("publish_at").le(now()).and(col("retire_at").is_null().or(col("retire_at").gt(now()))))
                     .order_by(col("sign_from"))
                     .columns(["kid", "public_jwk", "private_key_enc", "sign_from"])
@@ -191,7 +192,10 @@ pub async fn rotate_keys(client: &Client, crypt: &Encrypter) -> Result<()> {
         };
         if let Some(n) = delay_days {
             let key = generate_signing_key(crypt);
-            q.insert(Insert::into("signing_keys").set("kid", key.kid).set("public_jwk", key.jwk).set("private_key_enc", key.sealed).set("publish_at", now()).set("sign_from", now() + days(n))).await?;
+            q.insert(
+                Insert::into("signing_keys").set("kid", key.kid).set("public_jwk", to_db_json(&key.jwk)).set("private_key_enc", key.sealed).set("publish_at", now()).set("sign_from", now() + days(n)),
+            )
+            .await?;
         }
         // Each key a later one has taken over from retires a day after the
         // first of those began to sign.
@@ -203,7 +207,7 @@ pub async fn rotate_keys(client: &Client, crypt: &Encrypter) -> Result<()> {
             let Some(successor) = froms.iter().map(|(_, next, _)| *next).filter(|next| next > from).min() else { continue };
             q.update(Update::table("signing_keys").key([kid.as_str()]).set("retire_at", Timestamp(successor + DAY))).await?;
         }
-        q.delete(Delete::from("signing_keys").filter(col("retire_at").lt(now() - days(1)))).await?;
+        q.delete(Delete::from("signing_keys").whole().filter(col("retire_at").lt(now() - days(1)))).await?;
         Ok(())
     }
     .await;
@@ -214,6 +218,6 @@ const DAY: i64 = 86_400 * 1_000_000;
 
 /// Every key's kid, when it signs from and when it retires, in microseconds.
 async fn sign_froms(q: Q<'_>) -> Result<Vec<(String, i64, Option<i64>)>> {
-    let rows = q.query(Query::table("signing_keys").columns(["kid", "sign_from", "retire_at"])).await?;
+    let rows = q.query(Query::table("signing_keys").whole().columns(["kid", "sign_from", "retire_at"])).await?;
     rows.iter().map(|r| Ok((r.text("kid")?, r.get::<Timestamp>("sign_from")?.micros(), r.get::<Option<Timestamp>>("retire_at")?.map(Timestamp::micros)))).collect()
 }

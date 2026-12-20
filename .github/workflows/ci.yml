@@ -26,7 +26,7 @@ jobs:
       # The suite makes a database of its own for each stack it starts, as
       # the administrator (conformance/README.md).
       database:
-        image: hoie/database:0.1.5
+        image: hoie/database:0.2.0
         env:
           DATABASE_ADMIN_PASSWORD: auth
         ports:
@@ -106,7 +106,7 @@ jobs:
           DATABASE_PASSWORD: auth
         run: |
           docker network create ci
-          docker run -d --name db --network ci -e DATABASE_ADMIN_PASSWORD hoie/database:0.1.5
+          docker run -d --name db --network ci -e DATABASE_ADMIN_PASSWORD hoie/database:0.2.0
           for i in $(seq 1 60); do docker exec db database ping >/dev/null 2>&1 && break; sleep 1; done
           docker exec -e DATABASE_PASSWORD db database create auth
           # A services file with one of each kind of client, mounted the way

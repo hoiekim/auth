@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { createHash, createPrivateKey, randomBytes, sign, type KeyObject } from "node:crypto";
-import { col, days, Delete, hours, Insert, KeyRange, minutes, now, Query, seconds, Update } from "@hoie/database-client";
+import { Bound, KeyRange, Query, Update, Insert, Delete, col, days, hours, minutes, now, seconds } from "@hoie/database-client";
 import {
   API_CSP,
   authorizeParams,
@@ -177,7 +177,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
   let signingKey: { kid: string; key: KeyObject } | null = null;
   async function forge(claims: Record<string, unknown>, header: Record<string, unknown> = {}): Promise<string> {
     if (!signingKey) {
-      const row = (await stack.row(Query.table("signing_keys").filter(col("sign_from").le(now())).orderBy(col("sign_from").desc()).columns(["kid", "private_key_enc"])))!;
+      const row = (await stack.row(Query.table("signing_keys").whole().filter(col("sign_from").le(now())).orderBy(col("sign_from").desc()).columns(["kid", "private_key_enc"])))!;
       signingKey = { kid: row.kid, key: createPrivateKey({ key: stack.crypt.decrypt(row.private_key_enc, row.kid), format: "der", type: "pkcs8" }) };
     }
     const h = b64u(JSON.stringify({ alg: "EdDSA", typ: "at+jwt", kid: signingKey.kid, ...header }));
@@ -234,7 +234,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       expect(key.x).toMatch(/^[A-Za-z0-9_-]{43}$/);
       const thumb = b64u(createHash("sha256").update(JSON.stringify({ crv: "Ed25519", kty: "OKP", x: key.x })).digest());
       expect(key.kid).toBe(thumb);
-      const row = await stack.row(Query.table("signing_keys").columns(["kid"]));
+      const row = await stack.row(Query.table("signing_keys").whole().columns(["kid"]));
       expect(row!.kid).toBe(thumb);
     });
 
@@ -281,7 +281,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       await stack.db.insert(Insert.into("client_secrets").set("client_id", "mailbox").set("secret_hash", sha256(secret)));
       const header = `Basic ${Buffer.from(`mailbox:${secret.replace(/\+/g, "%2B").replace(/ /g, "+")}`).toString("base64")}`;
       expect(await errorOf(await probe(header))).toEqual(INVALID_REFRESH);
-      await stack.db.update(Update.table("client_secrets").filter(col("secret_hash").eq(sha256(secret))).set("revoked_at", now()));
+      await stack.db.update(Update.table("client_secrets").key(["mailbox", sha256(secret)]).set("revoked_at", now()));
     });
 
     test.each([
@@ -315,7 +315,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
       const second = await stack.clientSecret("wiki");
       expect(await errorOf(await probe(basic("wiki", second)))).toEqual(INVALID_REFRESH);
       expect(await errorOf(await probe(stack.basic("wiki")))).toEqual(INVALID_REFRESH);
-      await stack.db.update(Update.table("client_secrets").filter(col("secret_hash").eq(sha256(second))).set("revoked_at", now()));
+      await stack.db.update(Update.table("client_secrets").key(["wiki", sha256(second)]).set("revoked_at", now()));
       const res = await probe(basic("wiki", second));
       expect(res.headers.get("WWW-Authenticate")).toBe('Basic realm="auth"');
       expect(await errorOf(res)).toEqual(INVALID_CLIENT);
@@ -703,10 +703,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
           message: "You don't have access to notes. Ask an administrator for access.",
           links: [{ href: "/account", text: "Your account" }],
         });
-        const codes = Query.table("sessions")
+        const codes = Query.table("sessions").planned()
           .alias("s")
           .index("sessions_user", KeyRange.eq([u.id]))
-          .join(Query.table("auth_codes").alias("a").index("auth_codes_session", KeyRange.eq([col("s.id")])))
+          .join(Query.table("auth_codes").planned().alias("a").index("auth_codes_session", KeyRange.eq([col("s.id")])))
           .columns(["a.code_hash"]);
         expect(await stack.rows(codes)).toHaveLength(0);
         expect(await stack.rows(Query.table("access").key([u.id, "notes"]))).toHaveLength(0);
@@ -866,10 +866,10 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
       // Stored hashed, bound to the SSO session and ending with it.
       const rt = await stack.row(
-        Query.table("refresh_tokens")
+        Query.table("refresh_tokens").planned()
           .alias("r")
           .key([sha256(body.refresh_token)])
-          .join(Query.table("sessions").alias("s").key([col("r.session_id")]))
+          .join(Query.table("sessions").planned().alias("s").key([col("r.session_id")]))
           .columns(["r.family_id", "r.session_id", "r.user_id", "r.client_id", "r.rotated_at", "r.revoked_at"])
           .select("with_session", col("r.expires_at").eq(col("s.ends_at"))),
       );
@@ -1485,7 +1485,7 @@ describe.skipIf(!enabled)("OAuth and OIDC", () => {
 
     const introspect = (clientId: string, token: string, headers: Record<string, string> = {}) => form("/oauth/introspect", { token }, stack.basic(clientId), headers);
     // The mailbox client's failure counters: its own, and one per address.
-    const failures = Query.table("throttle").filter(col("key").like("client:mailbox:introspect-fail%"));
+    const failures = Query.table("throttle").range(KeyRange.of(Bound.included(["client:mailbox:introspect-fail"]), Bound.excluded(["client:mailbox:introspect-faim"])));
 
     test("an app password of the caller's service is active, with its owner, scopes, role and id", async () => {
       const user = await stack.user({ username: uname("ip"), access: { mailbox: "admin" } });

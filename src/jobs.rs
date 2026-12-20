@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use hoie_database_client::{col, days, hours, now, Client, Delete, Expr};
+use hoie_database_client::{days, hours, now, Bound, Client, Delete, Expr, KeyRange};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -22,15 +22,18 @@ pub async fn housekeep(client: &Client, audit_retention_days: i32) -> Result<boo
     let Some(lock) = client.try_lock("auth.housekeeping").await? else { return Ok(false) };
     let swept = async {
         let q = Q::Pool(client);
-        let gone = |table: &str, condition: Expr| q.delete(Delete::from(table).filter(condition));
-        gone("auth_codes", col("expires_at").lt(now() - hours(1))).await?;
-        gone("one_time_tokens", col("expires_at").lt(now() - days(1))).await?;
-        gone("sessions", col("expires_at").lt(now()).or(col("ends_at").lt(now()))).await?;
-        gone("refresh_tokens", col("expires_at").lt(now()).or(col("revoked_at").lt(now() - days(1)))).await?;
-        gone("invites", col("accepted_at").is_null().and(col("expires_at").lt(now() - days(30)))).await?;
-        gone("throttle", col("window_start").lt(now() - days(1))).await?;
-        gone("outbox", col("delivered_at").lt(now() - days(7)).or(col("failed_at").lt(now() - days(7)))).await?;
-        gone("audit", col("at").lt(now() - days(i64::from(audit_retention_days)))).await?;
+        let before = |table: &str, index: &str, cutoff: Expr| q.delete(Delete::from(table).index(index, KeyRange::new(Bound::Unbounded, Bound::excluded([cutoff]))));
+        before("auth_codes", "auth_codes_expires", now() - hours(1)).await?;
+        before("one_time_tokens", "one_time_tokens_expires", now() - days(1)).await?;
+        before("sessions", "sessions_expires", now()).await?;
+        before("sessions", "sessions_ends", now()).await?;
+        before("refresh_tokens", "refresh_tokens_expires", now()).await?;
+        before("refresh_tokens", "refresh_tokens_revoked", now() - days(1)).await?;
+        before("invites", "invites_pending_expires", now() - days(30)).await?;
+        before("throttle", "throttle_window", now() - days(1)).await?;
+        before("outbox", "outbox_delivered", now() - days(7)).await?;
+        before("outbox", "outbox_failed", now() - days(7)).await?;
+        before("audit", "audit_at", now() - days(i64::from(audit_retention_days))).await?;
         Ok(true)
     }
     .await;

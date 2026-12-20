@@ -21,7 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "server-
 http-body-util = "0.1"
 bytes = "1"
 # hoie-database's client; `tls` builds it on the rustls and ring below.
-hoie-database-client = { version = "0.1.5", features = ["tls"] }
+hoie-database-client = { version = "0.2.0", features = ["tls"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 ring = "0.17"

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import net from "node:net";
-import { col, IndexDef, Insert, now, Query, seconds, Update } from "@hoie/database-client";
+import { IndexDef, Insert, KeyRange, Query, Update, col, now, seconds } from "@hoie/database-client";
 import { expectViolation } from "./contract";
 import { b64u, backChannel, Browser, checked, defaultServices, enabled, MONITOR, MONITOR_TOKEN, newId, sha256, signInTo, Stack, TEST_DATABASE_URL, waitFor, type ServerProcess, type TestUser } from "./harness";
 
@@ -381,7 +381,7 @@ describe.skipIf(!enabled)("alerts to a monitor", () => {
       expect(exit.code).toBe(0);
       expect(answeredAt).toBeGreaterThan(0);
       expect(exitedAt).toBeGreaterThanOrEqual(answeredAt);
-      const userId: string = (await stack.row(Query.table("users").filter(col("username").eq(username)).columns(["id"])))!.id;
+      const userId: string = (await stack.row(Query.table("users").index("users_username_key", KeyRange.eq([username])).columns(["id"])))!.id;
       const title = `${userId} was given auth:admin by host-cli`;
       const [push, ...more] = stack.http.pushesOf(title);
       expect(more).toEqual([]);

@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use hoie_database_client::Insert;
 
-use crate::db::{opt, Q};
+use crate::db::{opt, to_db_json, Q};
 use crate::error::Result;
 
 pub struct Audit<'a> {
@@ -40,7 +40,7 @@ impl<'a> Audit<'a> {
 }
 
 pub async fn audit(q: Q<'_>, e: Audit<'_>) -> Result<()> {
-    q.insert(Insert::into("audit").set("actor", opt(e.actor)).set("action", e.action).set("user_id", opt(e.user_id)).set("ip", opt(e.ip)).set("detail", e.detail)).await?;
+    q.insert(Insert::into("audit").set("actor", opt(e.actor)).set("action", e.action).set("user_id", opt(e.user_id)).set("ip", opt(e.ip)).set("detail", to_db_json(&e.detail))).await?;
     Ok(())
 }
 

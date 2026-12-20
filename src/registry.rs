@@ -64,7 +64,7 @@ impl ServiceRegistry {
         let mut query = Query::table("services_revision")
             .alias("r")
             .key([true])
-            .left_join(Query::table("services").alias("s"))
+            .left_join(Query::table("services").alias("s").whole())
             .left_join(Query::table("clients").alias("c").index("clients_service", KeyRange::eq([col("s.name")])))
             .order_by(col("s.created_at"))
             .order_by(col("s.name"))
@@ -190,7 +190,7 @@ pub async fn insert_service(q: Q<'_>, current: &Services, s: &Service, actor: &s
     if q.exists(Query::table("services").key([s.name.as_str()])).await? {
         bail!(409, "conflict", "A service named {} is registered already.", s.name);
     }
-    let registered = q.one(Query::table("services").select("n", count())).await?.int("n")?;
+    let registered = q.one(Query::table("services").whole().select("n", count())).await?.int("n")?;
     if registered >= MAX_REGISTERED {
         bail!(409, "conflict", "{MAX_REGISTERED} services are registered, the most there can be; delete one first.");
     }
@@ -297,7 +297,7 @@ pub async fn replace_service(q: Q<'_>, current: &Services, s: &Service) -> Resul
                 // A code issued for a URI that's gone goes with it.
                 let dropped: Vec<String> = old.redirect_uris.iter().filter(|u| !c.redirect_uris.contains(u)).cloned().collect();
                 if !dropped.is_empty() {
-                    q.delete(Delete::from("auth_codes").filter(col("client_id").eq(c.id.as_str()).and(col("redirect_uri").in_list(texts(&dropped))))).await?;
+                    q.delete(Delete::from("auth_codes").index("auth_codes_client", KeyRange::eq([c.id.as_str()])).filter(col("redirect_uri").in_list(texts(&dropped)))).await?;
                 }
             }
             None => {
@@ -377,8 +377,8 @@ pub async fn delete_service(q: Q<'_>, current: &Services, name: &str) -> Result<
     if source != Some(Source::File) {
         q.delete(Delete::rows(Query::table("access").index("access_service", KeyRange::eq([name])))).await?;
         q.delete(Delete::rows(Query::table("invites").index("invites_service", KeyRange::eq([name])))).await?;
-        q.update(Update::table("credentials").filter(col("service").eq(name).and(col("revoked_at").is_null())).set("revoked_at", now())).await?;
-        q.delete(Delete::from("outbox").filter(col("service").eq(name).and(col("delivered_at").is_null()).and(col("failed_at").is_null()))).await?;
+        q.update(Update::table("credentials").index("credentials_service", KeyRange::eq([name])).filter(col("revoked_at").is_null()).set("revoked_at", now())).await?;
+        q.delete(Delete::from("outbox").index("outbox_service", KeyRange::eq([name])).filter(col("delivered_at").is_null().and(col("failed_at").is_null()))).await?;
     }
     for c in &clients {
         let id = c.text("id")?;
@@ -398,8 +398,8 @@ fn clients_of(service: &str) -> Query {
 // A client that goes leaves nothing a later client of the same id could use.
 async fn retire_client(q: Q<'_>, id: &str) -> Result<()> {
     q.update(Update::table("client_secrets").range(KeyRange::eq([id])).filter(col("revoked_at").is_null()).set("revoked_at", now())).await?;
-    q.update(Update::table("refresh_tokens").filter(col("client_id").eq(id).and(col("revoked_at").is_null())).set("revoked_at", now())).await?;
-    q.delete(Delete::from("auth_codes").filter(col("client_id").eq(id))).await?;
+    q.update(Update::table("refresh_tokens").index("refresh_tokens_client", KeyRange::eq([id])).filter(col("revoked_at").is_null()).set("revoked_at", now())).await?;
+    q.delete(Delete::from("auth_codes").index("auth_codes_client", KeyRange::eq([id]))).await?;
     Ok(())
 }
 
@@ -409,7 +409,7 @@ pub async fn registered_problems(q: Q<'_>, api_key_prefix: Option<&str>) -> Resu
     if api_key_prefix.is_some() {
         return Ok(Vec::new());
     }
-    let rows = q.query(Query::table("services").filter(call(Func::ListLen, [col("api_key_scopes")]).gt(0)).columns(["name"])).await?;
+    let rows = q.query(Query::table("services").whole().filter(call(Func::ListLen, [col("api_key_scopes")]).gt(0)).columns(["name"])).await?;
     let mut out = Vec::new();
     for r in &rows {
         out.push(format!("API_KEY_PREFIX is required: the registered service {} declares api_key_scopes", r.text("name")?));

@@ -122,7 +122,59 @@ impl Columns for Row {
     }
 
     fn json(&self, column: &str) -> Result<serde_json::Value> {
-        Ok(self.get(column)?)
+        Ok(from_db_json(self.get::<hoie_database_client::Json>(column)?))
+    }
+}
+
+pub fn to_db_json(value: &serde_json::Value) -> hoie_database_client::Json {
+    match value {
+        serde_json::Value::Null => hoie_database_client::Json::Null,
+        serde_json::Value::Bool(b) => hoie_database_client::Json::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                hoie_database_client::Json::Number(i.into())
+            } else if let Some(u) = n.as_u64() {
+                hoie_database_client::Json::Number(u.into())
+            } else {
+                hoie_database_client::Json::Number(n.as_f64().and_then(hoie_database_client::JsonNumber::from_f64).unwrap_or_else(|| 0.into()))
+            }
+        }
+        serde_json::Value::String(s) => hoie_database_client::Json::String(s.clone()),
+        serde_json::Value::Array(arr) => hoie_database_client::Json::Array(arr.iter().map(to_db_json).collect()),
+        serde_json::Value::Object(obj) => {
+            let mut map = hoie_database_client::JsonMap::new();
+            for (k, v) in obj {
+                map.insert(k.clone(), to_db_json(v));
+            }
+            hoie_database_client::Json::Object(map)
+        }
+    }
+}
+
+pub fn from_db_json(value: hoie_database_client::Json) -> serde_json::Value {
+    match value {
+        hoie_database_client::Json::Null => serde_json::Value::Null,
+        hoie_database_client::Json::Bool(b) => serde_json::Value::Bool(b),
+        hoie_database_client::Json::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                serde_json::Value::Number(i.into())
+            } else if let Some(u) = n.as_u64() {
+                serde_json::Value::Number(u.into())
+            } else if let Some(f) = n.as_f64().and_then(serde_json::Number::from_f64) {
+                serde_json::Value::Number(f)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        hoie_database_client::Json::String(s) => serde_json::Value::String(s),
+        hoie_database_client::Json::Array(arr) => serde_json::Value::Array(arr.into_iter().map(from_db_json).collect()),
+        hoie_database_client::Json::Object(obj) => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in obj {
+                map.insert(k, from_db_json(v));
+            }
+            serde_json::Value::Object(map)
+        }
     }
 }
 

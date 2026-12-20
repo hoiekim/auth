@@ -153,7 +153,7 @@ describe.skipIf(!enabled)("the server process", () => {
       ["an x one character short", `{"kty":"OKP","crv":"Ed25519","x":"${"A".repeat(42)}"}`],
       ["an x outside base64url", `{"kty":"OKP","crv":"Ed25519","x":"${"A".repeat(42)}+"}`],
     ])("a signing key whose public half is %s holds the start, named, until it is fixed", async (_, broken) => {
-      const key = (await stack.row(Query.table("signing_keys").orderBy(col("sign_from")).columns(["kid", "public_jwk"])))!;
+      const key = (await stack.row(Query.table("signing_keys").whole().orderBy(col("sign_from")).columns(["kid", "public_jwk"])))!;
       await stack.db.update(Update.table("signing_keys").key([key.kid]).set("public_jwk", json(JSON.parse(broken))));
       const copy = await stack.spawn();
       try {

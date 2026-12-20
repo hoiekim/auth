@@ -1,5 +1,5 @@
 import { type Subprocess } from "bun";
-import { Client, Delete, Insert, PRIMARY, Query, Timestamp, Update, col, now, seconds, type Row } from "@hoie/database-client";
+import { Bound, Client, Delete, Insert, KeyRange, PRIMARY, Query, Timestamp, Update, col, now, seconds, type Row } from "@hoie/database-client";
 import { createCipheriv, createDecipheriv, createHash, createHmac, createPublicKey, hkdfSync, type KeyObject, randomBytes, verify as verifySignature } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
@@ -1510,14 +1510,15 @@ export class Stack {
   // Rate-limit counters, single-use WebAuthn challenges and the rest of the
   // throttle table: emptied between tests that would otherwise share a limit.
   async resetLimits(): Promise<void> {
-    await this.#db.delete(Delete.from("throttle"));
+    await this.#db.delete(Delete.from("throttle").range(KeyRange.of(Bound.included([""]), Bound.Unbounded)));
   }
 
   // ---------------------------------------------------------- reading state
 
   // The outbox, decoded: what was queued for each service, delivered or not.
   async outbox(service?: string): Promise<{ id: string; service: string; type: string; payload: Record<string, any>; claims: Record<string, any>; delivered: boolean; failed: boolean; attempts: number }[]> {
-    const rows = await this.rows(Query.table("outbox").columns(["id", "service", "token", "delivered_at", "failed_at", "attempts"]));
+    const base = service !== undefined ? Query.table("outbox").index("outbox_service", KeyRange.eq([service])) : Query.table("outbox").range(KeyRange.of(Bound.included([0]), Bound.Unbounded));
+    const rows = await this.rows(base.columns(["id", "service", "token", "delivered_at", "failed_at", "attempts"]));
     return rows
       .filter((r) => service === undefined || r.service === service)
       .map((r) => {
@@ -1529,7 +1530,7 @@ export class Stack {
 
   // Audit rows, oldest first, optionally of one action.
   async audit(action?: string): Promise<{ id: string; actor: string | null; action: string; user_id: string | null; ip: string | null; detail: Record<string, any> }[]> {
-    const rows = await this.rows(Query.table("audit").columns(["id", "actor", "action", "user_id", "ip", "detail"]));
+    const rows = await this.rows(Query.table("audit").range(KeyRange.of(Bound.included([0]), Bound.Unbounded)).columns(["id", "actor", "action", "user_id", "ip", "detail"]));
     return rows.map((r) => ({ ...r, id: String(r.id) }) as any).filter((r) => action === undefined || r.action === action);
   }
 

@@ -149,9 +149,9 @@ describe.skipIf(!enabled)("administration API", () => {
       const row = await stack.row(Query.table("users").key([target.id]).columns(["name", "disabled_at"]));
       expect(row).toEqual({ name: target.name, disabled_at: null });
       expect(await stack.rows(Query.table("access").range(KeyRange.eq([target.id])).columns(["role"]))).toEqual([{ role: "member" }]);
-      expect(await stack.rows(Query.table("users").filter(col("username").eq("matrix-user")))).toHaveLength(0);
-      expect(await stack.rows(Query.table("invites").filter(col("email").eq("matrix@example.com")))).toHaveLength(0);
-      expect(await stack.rows(Query.table("credentials").filter(col("user_id").eq(bot.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("users").index("users_username_key", KeyRange.eq(["matrix-user"])))).toHaveLength(0);
+      expect(await stack.rows(Query.table("invites").indexRanges("invites_service", [KeyRange.eq(["wiki"]), KeyRange.eq(["tasks"])]).filter(col("email").eq("matrix@example.com")))).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").index("credentials_user", KeyRange.eq([bot.id])))).toHaveLength(0);
     });
 
     test.each([
@@ -414,7 +414,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const link = linkIn(mail);
       expect(`${link.origin}${link.pathname}`).toBe(`${stack.issuer}/activate`);
       expect((await checked(link)).status).toBe(200);
-      const tokens = await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)).columns(["purpose", "email"]));
+      const tokens = await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])).columns(["purpose", "email"]));
       expect(tokens).toEqual([{ purpose: "activate", email: `${username}@Example.com` }]);
 
       const [a] = await auditOf("user.create", user.id);
@@ -429,7 +429,7 @@ describe.skipIf(!enabled)("administration API", () => {
       await adminAlert(`created the bot ${username}`);
       const [a] = await auditOf("user.create", bot.id);
       expect(a!.detail).toEqual({ username, kind: "bot" });
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(bot.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([bot.id])))).toHaveLength(0);
 
       const owner = await stack.user({ username: uname("own") });
       const owned = await bodyOf(await root.api("POST", "/v1/users", { username: uname("bot"), kind: "bot", email: null, owner_id: owner.id }), 201);
@@ -636,7 +636,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const fresh = `${uname("nm")}@example.com`;
       const body = await bodyOf(await root.api("PATCH", `/v1/users/${user.id}`, { email: fresh }), 200);
       expect(body).toMatchObject({ email: fresh, email_verified: false });
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])))).toHaveLength(0);
       expect((await checked(linkIn(resetMail))).status).toBe(404);
 
       const notice = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: your email address is changing");
@@ -661,7 +661,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const second = await stack.smtp.waitFor(fresh, (m) => m.subject === "Activate your account");
       expect((await checked(linkIn(first))).status).toBe(404);
       expect((await checked(linkIn(second))).status).toBe(200);
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(created.id)).columns(["purpose", "email"]))).toEqual([{ purpose: "activate", email: fresh }]);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([created.id])).columns(["purpose", "email"]))).toEqual([{ purpose: "activate", email: fresh }]);
       await stack.smtp.waitFor(`${username}@example.com`, (m) => m.subject === "Security notice: your email address is changing");
     });
 
@@ -704,7 +704,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const body = await bodyOf(await root.api("PATCH", `/v1/users/${user.id}`, { disabled: true }), 200);
       expect(body.disabled).toBe(true);
       expect((await b.api("GET", "/v1/me")).status).toBe(401);
-      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])))).toHaveLength(0);
       expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])).columns(["role"]))).toEqual([{ role: "member" }]);
       const events = (await stack.outbox()).filter((e) => e.type === "user.disabled" && e.payload.sub === user.id);
       expect(events.map((e) => e.service).sort()).toEqual(["mailbox", "tasks", "wiki"]);
@@ -768,9 +768,13 @@ describe.skipIf(!enabled)("administration API", () => {
       const res = await root.api("DELETE", `/v1/users/${user.id}`);
       expect(res.status).toBe(204);
       expect(await res.text()).toBe("");
-      for (const table of ["users", "access", "sessions", "totp"]) {
-        const column = table === "users" ? "id" : "user_id";
-        expect(await stack.rows(Query.table(table).filter(col(column).eq(user.id)))).toHaveLength(0);
+      for (const query of [
+        Query.table("users").key([user.id]),
+        Query.table("access").range(KeyRange.eq([user.id])),
+        Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])),
+        Query.table("totp").key([user.id]),
+      ]) {
+        expect(await stack.rows(query)).toHaveLength(0);
       }
       const events = (await stack.outbox()).filter((e) => e.type === "user.deleted" && e.payload.sub === user.id);
       expect(events.map((e) => e.service).sort()).toEqual(["mailbox", "tasks", "wiki"]);
@@ -975,7 +979,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(res.status).toBe(204);
       expect((await a.api("GET", "/v1/me")).status).toBe(401);
       expect((await b.api("GET", "/v1/me")).status).toBe(401);
-      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])))).toHaveLength(0);
       const ended = (await stack.outbox("wiki")).filter((e) => e.type === "session.ended" && e.payload.sid === a.sessionId);
       expect(ended.map((e) => e.payload)).toEqual([{ sid: a.sessionId }]);
       const refreshed = await backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token }, stack.basic("wiki"));
@@ -1000,7 +1004,7 @@ describe.skipIf(!enabled)("administration API", () => {
       const mail = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Reset your password");
       const link = linkIn(mail);
       expect(`${link.origin}${link.pathname}`).toBe(`${stack.issuer}/reset/confirm`);
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)).columns(["purpose", "email"]))).toEqual([{ purpose: "reset", email: user.email }]);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])).columns(["purpose", "email"]))).toEqual([{ purpose: "reset", email: user.email }]);
       expect(await auditOf("reset.sent", user.id)).toEqual([expect.objectContaining({ actor: admin.user.id, ip: root.ip, detail: {} })]);
       await adminAlert(`sent a reset link to ${user.username}`);
       // The factors and sessions stay.
@@ -1014,8 +1018,13 @@ describe.skipIf(!enabled)("administration API", () => {
       await stack.db.insert(Insert.into("passkeys").set("id", newId("pk")).set("user_id", user.id).set("credential_id", randomBytes(16)).set("public_key", randomBytes(32)).set("name", "Key"));
       const s = await stack.session(user, { amr: ["pwd", "otp", "mfa"] });
       expect((await root.api("POST", `/v1/users/${user.id}/reset`, { clear_mfa: true })).status).toBe(204);
-      for (const table of ["totp", "passkeys", "recovery_codes", "sessions"]) {
-        expect(await stack.rows(Query.table(table).filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      for (const query of [
+        Query.table("totp").key([user.id]),
+        Query.table("passkeys").index("passkeys_user", KeyRange.eq([user.id])),
+        Query.table("recovery_codes").range(KeyRange.eq([user.id])),
+        Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])),
+      ]) {
+        expect(await stack.rows(query)).toHaveLength(0);
       }
       expect((await s.api("GET", "/v1/me")).status).toBe(401);
       const notice = await stack.smtp.waitFor(user.email!, (m) => m.subject === "Security notice: two-factor authentication was cleared by an administrator");
@@ -1025,7 +1034,7 @@ describe.skipIf(!enabled)("administration API", () => {
       expect(await auditOf("mfa.cleared", user.id)).toEqual([expect.objectContaining({ actor: admin.user.id, ip: root.ip, detail: {} })]);
       expect(await auditOf("reset.sent", user.id)).toEqual([]);
       await adminAlert(`cleared the MFA of ${user.username}`);
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])))).toHaveLength(0);
     });
 
     test("both: one alert naming both, both mails, both audit rows", async () => {
@@ -1182,7 +1191,7 @@ describe.skipIf(!enabled)("administration API", () => {
         "forbidden",
         "You need a role on mailbox to create app passwords for it.",
       );
-      expect(await stack.rows(Query.table("credentials").filter(col("user_id").inList([bot.id, noRole.id])))).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").indexRanges("credentials_user", [KeyRange.eq([bot.id]), KeyRange.eq([noRole.id])]))).toHaveLength(0);
     });
 
     test("a bot's credential is not reachable through another bot", async () => {
@@ -1276,7 +1285,7 @@ describe.skipIf(!enabled)("administration API", () => {
         "conflict",
         "notes is closed to sign-up, so it takes no invitations; an admin grants access to existing accounts.",
       );
-      expect(await stack.rows(Query.table("invites").filter(col("email").eq(email)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("invites").index("invites_service", KeyRange.eq(["notes"])).filter(col("email").eq(email)))).toHaveLength(0);
     });
 
     test("3 an hour to one address, from anyone; then 429 with Retry-After", async () => {
@@ -1292,7 +1301,7 @@ describe.skipIf(!enabled)("administration API", () => {
         expect(retry).toBeLessThanOrEqual(3600);
         await expectError(res, 429, "rate_limited", "Too many invitations; try again later.");
       }
-      expect(await stack.rows(Query.table("invites").filter(col("email").lower().eq(val(email).lower())))).toHaveLength(3);
+      expect(await stack.rows(Query.table("invites").indexRanges("invites_service", [KeyRange.eq(["wiki"]), KeyRange.eq(["mailbox"])]).filter(col("email").lower().eq(val(email).lower())))).toHaveLength(3);
     });
 
     test("10 an hour from one admin, and 10 from one client, each counted on its own", async () => {
@@ -1484,7 +1493,7 @@ describe.skipIf(!enabled)("administration API", () => {
       } while (next);
       expect(paged).toEqual(ids.map(String));
       expect((await bodyOf(await root.api("GET", `/v1/audit?user=${user.id}&after=${ids[2]}`), 200)).items.map((r: any) => r.id)).toEqual(ids.slice(3).map(String));
-      await stack.db.delete(Delete.from("audit").filter(col("user_id").eq(user.id)));
+      await stack.db.delete(Delete.from("audit").index("audit_user", KeyRange.eq([user.id])));
     });
 
     test.each([

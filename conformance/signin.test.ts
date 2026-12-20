@@ -200,7 +200,7 @@ describe.skipIf(!enabled)("signing in", () => {
   const sessionByToken = async (token: string | undefined) => {
     const row = await stack.row(
       Query.table("sessions")
-        .filter(col("token_hash").eq(sha256(token ?? "")))
+        .index("sessions_token_hash_key", KeyRange.eq([sha256(token ?? "")]))
         .columns(["id", "user_id", "amr", "ip", "user_agent", "auth_time", "expires_at", "ends_at", "last_seen_at"]),
     );
     return row as
