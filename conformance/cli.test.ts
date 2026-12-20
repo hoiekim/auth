@@ -64,7 +64,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
 
   const cli = (args: string[], opts: { stdin?: string; env?: Record<string, string | undefined> } = {}) => stack.cli(args, opts);
   const userRow = async (username: string) => {
-    const row = await stack.row(Query.table("users").filter(col("username").eq(username)));
+    const row = await stack.row(Query.table("users").index("users_username_key", KeyRange.eq([username])));
     return row as { id: string; username: string; name: string; email: string | null; kind: string; owner_id: string | null; password_hash: string | null; disabled_at: Date | null; email_verified_at: Date | null } | undefined;
   };
   const auditOf = async (userId: string) => (await stack.audit()).filter((a) => a.user_id === userId).map((a) => ({ actor: a.actor, action: a.action, detail: a.detail }));
@@ -335,8 +335,13 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       expect((await a.get("/v1/me")).status).toBe(200);
       const exit = await cli(["user", "clear-mfa", user.username]);
       expectExit(exit, 0, [`cleared the second factors of ${user.username} and signed them out`, `emailed ${user.email}`]);
-      for (const table of ["totp", "passkeys", "recovery_codes", "sessions"]) {
-        expect(await stack.rows(Query.table(table).filter(col("user_id").eq(user.id)))).toHaveLength(0);
+      for (const query of [
+        Query.table("totp").key([user.id]),
+        Query.table("passkeys").index("passkeys_user", KeyRange.eq([user.id])),
+        Query.table("recovery_codes").range(KeyRange.eq([user.id])),
+        Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])),
+      ]) {
+        expect(await stack.rows(query)).toHaveLength(0);
       }
       expect((await a.get("/v1/me")).status).toBe(401);
       expect(await auditOf(user.id)).toEqual([{ actor: "host-cli", action: "mfa.cleared", detail: {} }]);
@@ -524,7 +529,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
             .values(["notes", "notes", "confidential", ["https://notes.example.com/auth/callback"]])
             .values(["notes-ios", "notes", "public", ["com.example.notes:/auth/callback"]]),
         );
-        await other.db.update(Update.table("services_revision").set("revision", col("revision").add(1)));
+        await other.db.update(Update.table("services_revision").key([true]).set("revision", col("revision").add(1)));
         const exit = await other.cli(["client", "secret", "notes"]);
         expect(exit.code).toBe(0);
         const res = await backChannel(other, "/oauth/introspect", { token: "x" }, basic("notes", exit.out[0]!));
@@ -575,7 +580,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
           expect(Buffer.from(row.secret_enc).subarray(0, 3).toString()).toBe("v2:");
           expect(crypt2.decrypt(row.secret_enc, u.id).equals(u.totpSecret!)).toBe(true);
         }
-        const signing = (await e.row(Query.table("signing_keys").columns(["kid", "private_key_enc"])))!;
+        const signing = (await e.row(Query.table("signing_keys").whole().columns(["kid", "private_key_enc"])))!;
         expect(crypt2.decrypt(signing.private_key_enc, signing.kid).length).toBeGreaterThan(0);
         expectExit(await e.cli(["encryption", "status"], { env: v2 }), 0, [
           "TOTP secrets: v2: 2, v3: 1 (1 no configured key can read)",
@@ -912,7 +917,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       ]);
       expect(exit.stdout).not.toContain(dup);
       expect(exit.stdout).not.toContain("abc123");
-      expect(await stack.rows(Query.table("credentials").filter(col("secret_hash").eq(Buffer.from(dup, "hex"))))).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").index("credentials_secret_hash_key", KeyRange.eq([Buffer.from(dup, "hex")])))).toHaveLength(0);
     });
 
     test.each([
@@ -958,7 +963,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
 
       const rows = await stack.rows(
         Query.table("credentials")
-          .filter(col("user_id").eq(owner.id).or(col("user_id").eq(other.id)))
+          .indexRanges("credentials_user", [KeyRange.eq([owner.id]), KeyRange.eq([other.id])])
           .orderBy(col("id"))
           .columns(["id", "user_id", "kind", "service", "scopes", "name", "created_at", "last_used_at", "expires_at", "revoked_at"]),
       );
@@ -1044,9 +1049,9 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       try {
         expectExit(await empty.cli(["migrate"]), 0, [...TABLES.map((t) => `migrate: table ${t} created`), "the schema is up to date"]);
         expect(await tables(empty)).toEqual([...TABLES].sort());
-        expect(await empty.rows(Query.table("signing_keys"))).toHaveLength(0);
+        expect(await empty.rows(Query.table("signing_keys").whole())).toHaveLength(0);
         expectExit(await empty.cli(["migrate"]), 0, ["the schema is up to date"]);
-        expect(await empty.rows(Query.table("audit"))).toHaveLength(0);
+        expect(await empty.audit()).toHaveLength(0);
       } finally {
         await empty.stop();
       }
@@ -1057,7 +1062,7 @@ describe.skipIf(!enabled)("the break-glass CLI", () => {
       try {
         expectExit(await empty.cli(["encryption", "status"]), 0, ["TOTP secrets: none", "signing keys: v1: 1", "AUTH_ENCRYPTION_KEY is v1"]);
         expect(await tables(empty)).toEqual([...TABLES].sort());
-        expect(await empty.rows(Query.table("audit"))).toHaveLength(0);
+        expect(await empty.audit()).toHaveLength(0);
       } finally {
         await empty.stop();
       }

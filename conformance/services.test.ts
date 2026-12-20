@@ -571,7 +571,7 @@ describe.skipIf(!enabled)("registered services", () => {
     });
 
     test("at most 100 registered services", async () => {
-      const { n } = (await stack.row(Query.table("services").select("n", count())))!;
+      const { n } = (await stack.row(Query.table("services").whole().select("n", count())))!;
       const prefix = `fill-${randomBytes(3).toString("hex")}`;
       let fill = Insert.into("services").columns(["name", "roles", "mfa_roles", "signup", "created_by"]);
       for (let g = 1; g <= 100 - n; g++) fill = fill.values([`${prefix}-${g}`, ["member"], [], "closed", "test"]);
@@ -585,7 +585,7 @@ describe.skipIf(!enabled)("registered services", () => {
         await expectError(await register(def(sname())), 409, "conflict", "100 services are registered, the most there can be; delete one first.");
         expect((await root.api("DELETE", `/v1/services/${name}`)).status).toBe(204);
       } finally {
-        await stack.db.delete(Delete.from("services").filter(col("name").like(`${prefix}-%`)));
+        await stack.db.delete(Delete.from("services").whole().filter(col("name").like(`${prefix}-%`)));
       }
     });
 
@@ -767,7 +767,7 @@ describe.skipIf(!enabled)("registered services", () => {
       expect(await stack.rows(Query.table("auth_codes").key([sha256(unused.code)]))).toHaveLength(0);
       expect(await stack.rows(Query.table("clients").key([tv]))).toHaveLength(0);
       // The user's session is untouched.
-      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(user.id)))).toHaveLength(1);
+      expect(await stack.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([user.id])))).toHaveLength(1);
       const [a] = await auditFor("service.update", name);
       expect(a!.detail).toEqual({ service: name, fields: ["clients"], added_clients: [`${name}-ios`], removed_clients: [tv] });
       await adminAlert(`changed the clients of the service ${name}; added the redirect URIs com.example.app:/cb, https://out.example.com/`);
@@ -850,12 +850,12 @@ describe.skipIf(!enabled)("registered services", () => {
       const res = await root.api("DELETE", `/v1/services/${name}`);
       expect(res.status).toBe(204);
       expect(await stack.rows(Query.table("services").key([name]))).toHaveLength(0);
-      expect(await stack.rows(Query.table("clients").filter(col("service").eq(name)))).toHaveLength(0);
-      expect(await stack.rows(Query.table("access").filter(col("service").eq(name)))).toHaveLength(0);
-      expect(await stack.rows(Query.table("invites").filter(col("service").eq(name)))).toHaveLength(0);
-      expect(await stack.rows(Query.table("credentials").filter(col("service").eq(name).and(col("revoked_at").isNull())))).toHaveLength(0);
-      expect(await stack.rows(Query.table("credentials").filter(col("service").eq(name)))).toHaveLength(1);
-      expect(await stack.rows(Query.table("outbox").filter(col("service").eq(name).and(col("delivered_at").isNull()).and(col("failed_at").isNull())))).toHaveLength(0);
+      expect(await stack.rows(Query.table("clients").index("clients_service", KeyRange.eq([name])))).toHaveLength(0);
+      expect(await stack.rows(Query.table("access").index("access_service", KeyRange.eq([name])))).toHaveLength(0);
+      expect(await stack.rows(Query.table("invites").index("invites_service", KeyRange.eq([name])))).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").index("credentials_service", KeyRange.eq([name])).filter(col("revoked_at").isNull()))).toHaveLength(0);
+      expect(await stack.rows(Query.table("credentials").index("credentials_service", KeyRange.eq([name])))).toHaveLength(1);
+      expect(await stack.rows(Query.table("outbox").index("outbox_service", KeyRange.eq([name])).filter(col("delivered_at").isNull().and(col("failed_at").isNull())))).toHaveLength(0);
       expect(await stack.rows(Query.table("client_secrets").range(KeyRange.eq([name])).filter(col("revoked_at").isNull()))).toHaveLength(0);
       const rt = (await stack.row(Query.table("refresh_tokens").key([sha256(tokens.refresh_token)]).columns(["revoked_at"])))!;
       expect(rt.revoked_at).not.toBeNull();
@@ -903,7 +903,7 @@ describe.skipIf(!enabled)("registered services", () => {
         await tx.insert(Insert.into("services").set("name", name).set("roles", ["member"]).set("mfa_roles", []).set("signup", "invite").set("created_by", "test"));
         await tx.insert(Insert.into("clients").set("id", "mailbox").set("service", name).set("type", "confidential").set("redirect_uris", ["https://elsewhere.example.com/cb"]));
         await tx.insert(Insert.into("access").set("user_id", user.id).set("service", name).set("role", "member").set("granted_by", "host-cli"));
-        await tx.update(Update.table("services_revision").set("revision", col("revision").add(1)));
+        await tx.update(Update.table("services_revision").key([true]).set("revision", col("revision").add(1)));
       });
       const listed = await list();
       expect(listed.items.find((s: any) => s.name === name)).toBeUndefined();
@@ -922,7 +922,7 @@ describe.skipIf(!enabled)("registered services", () => {
       await adminAlert(`deleted the held copy of the service ${name}`);
       // The file's client keeps its secret; the copy's own name loses its access.
       expect(await authStatus("mailbox", stack.secrets.mailbox!)).toBe(200);
-      expect(await stack.rows(Query.table("access").filter(col("service").eq(name)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("access").index("access_service", KeyRange.eq([name])))).toHaveLength(0);
       expect((await auditFor("service.delete", name))[0]!.detail).toEqual({ service: name, held: true });
     });
   });

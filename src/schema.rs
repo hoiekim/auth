@@ -13,8 +13,7 @@
 
 use std::time::{Duration, Instant};
 
-use hoie_database_client::{col, list, Client, ColumnDef, Db, Expr, IndexDef, Insert, OnDelete, TableDef, Type, Value};
-use serde_json::json;
+use hoie_database_client::{col, list, Client, ColumnDef, Db, Expr, IndexDef, Insert, Json, JsonMap, OnDelete, TableDef, Type, Value};
 
 use crate::error::{Error, Result};
 
@@ -159,6 +158,8 @@ pub fn tables() -> Vec<TableDef> {
         .primary_key(["id"])
         .unique("sessions_token_hash_key", ["token_hash"])
         .index(IndexDef::new("sessions_user").on(["user_id"]))
+        .index(IndexDef::new("sessions_expires").on(["expires_at"]))
+        .index(IndexDef::new("sessions_ends").on(["ends_at"]))
         .foreign_key(["user_id"], "users", OnDelete::Cascade);
 
     let refresh_tokens = TableDef::new("refresh_tokens")
@@ -178,6 +179,9 @@ pub fn tables() -> Vec<TableDef> {
         .index(IndexDef::new("refresh_tokens_session").on(["session_id"]).filter(col("session_id").is_not_null()))
         .index(IndexDef::new("refresh_tokens_family").on(["family_id"]))
         .index(IndexDef::new("refresh_tokens_user").on(["user_id"]))
+        .index(IndexDef::new("refresh_tokens_client").on(["client_id"]))
+        .index(IndexDef::new("refresh_tokens_expires").on(["expires_at"]))
+        .index(IndexDef::new("refresh_tokens_revoked").on(["revoked_at"]).filter(col("revoked_at").is_not_null()))
         .foreign_key(["session_id"], "sessions", OnDelete::Cascade)
         .foreign_key(["user_id"], "users", OnDelete::Cascade);
 
@@ -192,6 +196,8 @@ pub fn tables() -> Vec<TableDef> {
         .column(time("used_at").nullable())
         .primary_key(["code_hash"])
         .index(IndexDef::new("auth_codes_session").on(["session_id"]))
+        .index(IndexDef::new("auth_codes_client").on(["client_id"]))
+        .index(IndexDef::new("auth_codes_expires").on(["expires_at"]))
         .foreign_key(["session_id"], "sessions", OnDelete::Cascade);
 
     // App passwords and API keys.
@@ -210,6 +216,7 @@ pub fn tables() -> Vec<TableDef> {
         .primary_key(["id"])
         .unique("credentials_secret_hash_key", ["secret_hash"])
         .index(IndexDef::new("credentials_user").on(["user_id"]))
+        .index(IndexDef::new("credentials_service").on(["service"]))
         .foreign_key(["user_id"], "users", OnDelete::Cascade)
         .check("credentials_kind_check", one_of("kind", &["app_password", "api_key"]));
 
@@ -231,6 +238,7 @@ pub fn tables() -> Vec<TableDef> {
         .unique("invites_token_hash_key", ["token_hash"])
         .index(IndexDef::new("invites_service").on(["service", "id"]))
         .index(IndexDef::new("invites_accepted_by").on(["accepted_by"]).filter(col("accepted_by").is_not_null()))
+        .index(IndexDef::new("invites_pending_expires").on(["expires_at"]).filter(col("accepted_at").is_null()))
         .foreign_key(["accepted_by"], "users", OnDelete::SetNull);
 
     // Reset, email verification, activation.
@@ -243,6 +251,7 @@ pub fn tables() -> Vec<TableDef> {
         .column(time("used_at").nullable())
         .primary_key(["token_hash"])
         .index(IndexDef::new("one_time_tokens_user").on(["user_id"]))
+        .index(IndexDef::new("one_time_tokens_expires").on(["expires_at"]))
         .foreign_key(["user_id"], "users", OnDelete::Cascade)
         .check("one_time_tokens_purpose_check", one_of("purpose", &["reset", "verify_email", "activate"]));
 
@@ -265,7 +274,10 @@ pub fn tables() -> Vec<TableDef> {
         .column(time("delivered_at").nullable())
         .column(time("failed_at").nullable())
         .primary_key(["id"])
-        .index(IndexDef::new("outbox_pending").on(["next_attempt_at"]).filter(col("delivered_at").is_null().and(col("failed_at").is_null())));
+        .index(IndexDef::new("outbox_pending").on(["next_attempt_at"]).filter(col("delivered_at").is_null().and(col("failed_at").is_null())))
+        .index(IndexDef::new("outbox_service").on(["service"]))
+        .index(IndexDef::new("outbox_delivered").on(["delivered_at"]).filter(col("delivered_at").is_not_null()))
+        .index(IndexDef::new("outbox_failed").on(["failed_at"]).filter(col("failed_at").is_not_null()));
 
     let audit = TableDef::new("audit")
         .column(int("id").auto_increment())
@@ -274,7 +286,7 @@ pub fn tables() -> Vec<TableDef> {
         .column(text("action")) // 'login.ok', 'login.fail', 'access.put', 'mfa.cleared', …
         .column(text("user_id").nullable()) // the subject; no foreign key, so the log outlives a deleted user
         .column(text("ip").nullable())
-        .column(ColumnDef::new("detail", Type::Json).default(Value::Json(json!({})))) // never a secret, a token or a password
+        .column(ColumnDef::new("detail", Type::Json).default(Value::Json(Json::Object(JsonMap::new())))) // never a secret, a token or a password
         .primary_key(["id"])
         .index(IndexDef::new("audit_user").on(["user_id", "id"]))
         .index(IndexDef::new("audit_at").on(["at"]));
@@ -286,7 +298,8 @@ pub fn tables() -> Vec<TableDef> {
         .column(text("key")) // 'ip:1.2.3.4:login', 'user:usr_…:login'
         .column(time("window_start"))
         .column(int("hits"))
-        .primary_key(["key"]);
+        .primary_key(["key"])
+        .index(IndexDef::new("throttle_window").on(["window_start"]));
 
     // Services registered on the admin page (§6.2). The services file's are
     // read at start and never stored here. The server checks a name's form

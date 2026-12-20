@@ -175,7 +175,7 @@ describe.skipIf(!enabled)("account flows", () => {
   }
 
   async function userNamed(username: string): Promise<Record<string, any> | undefined> {
-    return stack.row(Query.table("users").filter(col("username").eq(username)));
+    return stack.row(Query.table("users").index("users_username_key", KeyRange.eq([username])));
   }
 
   async function auditFor(action: string, userId: string | null) {
@@ -288,7 +288,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(row.password_hash).toStartWith("$argon2id$");
       expect(await Bun.password.verify(PW, row.password_hash)).toBe(true);
 
-      const tokens = (await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(row.id)).columns(["purpose", "email", "used_at"]).select("ttl", col("expires_at").sub(now())))).map((t): any => ({ ...t, ttl: secondsOf(t.ttl) }));
+      const tokens = (await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([row.id])).columns(["purpose", "email", "used_at"]).select("ttl", col("expires_at").sub(now())))).map((t): any => ({ ...t, ttl: secondsOf(t.ttl) }));
       expect(tokens).toHaveLength(1);
       expect(tokens[0]).toMatchObject({ purpose: "verify_email", email, used_at: null });
       expect(tokens[0].ttl).toBeGreaterThan(24 * 3600 - 120);
@@ -325,7 +325,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(res.headers.getSetCookie().some((c) => c.startsWith("__Host-auth="))).toBe(true);
       const row = (await userNamed(username))!;
       expect(row.email).toBeNull();
-      const token = await stack.row(Query.table("one_time_tokens").filter(col("user_id").eq(row.id)).columns(["purpose", "email"]));
+      const token = await stack.row(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([row.id])).columns(["purpose", "email"]));
       expect(token).toEqual({ purpose: "verify_email", email: typed });
       const mail = await stack.smtp.waitFor(typed);
       expect(mail.subject).toBe("Your address was used for another account");
@@ -351,7 +351,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(input(p, "return_to")!.value).toBe("/x");
       expect(res.headers.getSetCookie().some((c) => c.startsWith("__Host-auth="))).toBe(false);
       // Nothing of the attempt stays.
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("email").eq(email)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([taken.id])).filter(col("email").eq(email)))).toHaveLength(0);
     });
 
     test("a refusal re-renders the form with every value kept and escaped, the password never", async () => {
@@ -633,7 +633,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const res = await stack.browser().form("/invite", { token, action: "accept" });
       expect(res.status).toBe(303);
       expect(res.headers.get("Location")).toBe(`/login?${new URLSearchParams({ return_to: `/invite?token=${token}` })}`);
-      expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
+      expect((await stack.row(Query.table("invites").index("invites_token_hash_key", KeyRange.eq([sha256(token)])).columns(["accepted_at"])))!.accepted_at).toBeNull();
     });
 
     test("POST accept, signed in: the role, audit rows, events, the invitation marked; a second use is refused", async () => {
@@ -766,7 +766,7 @@ describe.skipIf(!enabled)("account flows", () => {
       const { token } = await invite(`${uname("x")}@example.com`);
       const all = { token, action: "create", username: uname("h"), name: "H", password: PW, ...fields };
       await expectMessage(await stack.browser().form("/invite", all), 400, "Couldn't create the account", message, back(token));
-      expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
+      expect((await stack.row(Query.table("invites").index("invites_token_hash_key", KeyRange.eq([sha256(token)])).columns(["accepted_at"])))!.accepted_at).toBeNull();
     });
 
     test("POST create: the username, or the invited address, as the password is refused", async () => {
@@ -795,7 +795,7 @@ describe.skipIf(!enabled)("account flows", () => {
         back(token),
       );
       expect(await userNamed(username)).toBeUndefined();
-      expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
+      expect((await stack.row(Query.table("invites").index("invites_token_hash_key", KeyRange.eq([sha256(token)])).columns(["accepted_at"])))!.accepted_at).toBeNull();
     });
 
     test("POST create shares the per-IP account-creation limit with sign-up", async () => {
@@ -840,7 +840,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(out.code).toBe(0);
       const url = /https?:\/\/\S+\/activate\?token=\S+/.exec(out.stdout)![0];
       expect(new URL(url).origin).toBe(stack.issuer);
-      const [ttl] = (await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(scalar(Query.table("users").filter(col("username").eq(username)).columns(["id"])))).select("s", col("expires_at").sub(now())))).map((t): any => ({ s: secondsOf(t.s) }));
+      const [ttl] = (await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([scalar(Query.table("users").index("users_username_key", KeyRange.eq([username])).columns(["id"]))])).select("s", col("expires_at").sub(now())))).map((t): any => ({ s: secondsOf(t.s) }));
       expect(ttl.s).toBeGreaterThan(14 * 86400 - 120);
       expect(ttl.s).toBeLessThanOrEqual(14 * 86400);
       expect((await stack.browser().form("/activate", { token: tokenIn(url), password: NEW_PW })).status).toBe(303);
@@ -930,7 +930,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(await Bun.password.verify(PW, (await userRow(user.id))!.password_hash)).toBe(true);
       expect(await auditFor("user.activate", user.id)).toEqual([]);
       // Refused, the token is left as it was.
-      expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(user.id).and(col("purpose").eq("activate"))).columns(["used_at"]))).toEqual([{ used_at: null }]);
+      expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([user.id])).filter(col("purpose").eq("activate")).columns(["used_at"]))).toEqual([{ used_at: null }]);
     });
 
     test.each([
@@ -1001,7 +1001,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(mail.text).toContain("expires in 30 minutes");
       const link = linkIn(mail);
       expect(link.origin + link.pathname).toBe(`${stack.issuer}/reset/confirm`);
-      const [tok] = (await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(real.id)).columns(["purpose", "email"]).select("ttl", col("expires_at").sub(now())))).map((t): any => ({ ...t, ttl: secondsOf(t.ttl) }));
+      const [tok] = (await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([real.id])).columns(["purpose", "email"]).select("ttl", col("expires_at").sub(now())))).map((t): any => ({ ...t, ttl: secondsOf(t.ttl) }));
       expect(tok.purpose).toBe("reset");
       expect(tok.email).toBe(real.email);
       expect(tok.ttl).toBeGreaterThan(30 * 60 - 120);
@@ -1012,7 +1012,7 @@ describe.skipIf(!enabled)("account flows", () => {
       for (const u of [disabled, bot]) expect(stack.smtp.to(u.email!)).toEqual([]);
       for (const u of [disabled, bot, noEmail]) {
         expect(await auditFor("reset.requested", u.id)).toEqual([]);
-        expect(await stack.rows(Query.table("one_time_tokens").filter(col("user_id").eq(u.id)))).toHaveLength(0);
+        expect(await stack.rows(Query.table("one_time_tokens").index("one_time_tokens_user", KeyRange.eq([u.id])))).toHaveLength(0);
       }
     });
 
@@ -1092,7 +1092,7 @@ describe.skipIf(!enabled)("account flows", () => {
       expect(res.headers.get("Location")).toBe(`/login?${new URLSearchParams({ login_hint: u.username, notice: "reset" })}`);
       expect(await Bun.password.verify(NEW_PW, (await userRow(u.id))!.password_hash)).toBe(true);
       expect(await signedIn(session)).toBeNull();
-      expect(await stack.rows(Query.table("sessions").filter(col("user_id").eq(u.id)))).toHaveLength(0);
+      expect(await stack.rows(Query.table("sessions").index("sessions_user", KeyRange.eq([u.id])))).toHaveLength(0);
       const refresh = await backChannel(stack, "/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.refresh_token!, client_id: "tasks-ios" });
       expect(refresh.status).toBe(400);
       expect(((await refresh.json()) as any).error).toBe("invalid_grant");
@@ -1690,7 +1690,7 @@ describe.skipIf(!enabled)("a deployment whose services take no sign-ups", () => 
     const username = uname("closed");
     const res = await stack.browser().form("/signup", { username, email: `${username}@example.com`, password: PW }, { csrf: null, origin: "https://evil.example.com" });
     await expectMessage(res, 404, "Not available", "Accounts here are created by invitation.", null);
-    expect(await stack.rows(Query.table("users").filter(col("username").eq(username)))).toHaveLength(0);
+    expect(await stack.rows(Query.table("users").index("users_username_key", KeyRange.eq([username])))).toHaveLength(0);
   });
 
   test("the sign-in page offers no sign-up", async () => {
@@ -1713,7 +1713,7 @@ describe.skipIf(!enabled)("a deployment whose services take no sign-ups", () => 
     expect((await b.get(`/invite?token=${token}`)).status).toBe(200);
     await expectRefusal(await b.form("/invite", { token, action: "accept" }), 409, "This invitation is no longer valid.");
     expect(await stack.rows(Query.table("access").range(KeyRange.eq([user.id])))).toHaveLength(0);
-    expect((await stack.row(Query.table("invites").filter(col("token_hash").eq(sha256(token))).columns(["accepted_at"])))!.accepted_at).toBeNull();
+    expect((await stack.row(Query.table("invites").index("invites_token_hash_key", KeyRange.eq([sha256(token)])).columns(["accepted_at"])))!.accepted_at).toBeNull();
   });
 
   test("an invitation whose service has since closed: creating the account is 409, no longer valid, and makes no account", async () => {
@@ -1724,7 +1724,7 @@ describe.skipIf(!enabled)("a deployment whose services take no sign-ups", () => 
       href: `/invite?${new URLSearchParams({ token })}`,
       text: "Back",
     });
-    expect(await stack.rows(Query.table("users").filter(col("username").eq(username)))).toHaveLength(0);
+    expect(await stack.rows(Query.table("users").index("users_username_key", KeyRange.eq([username])))).toHaveLength(0);
   });
 
   test("an invitation to a registered service, still valid, is accepted", async () => {

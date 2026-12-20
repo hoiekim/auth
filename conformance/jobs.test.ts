@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { col, days, Delete, type Expr, hours, Insert, minutes, now, Query, scalar, seconds, Update } from "@hoie/database-client";
+import { Bound, KeyRange, Query, Update, Insert, Delete, col, days, type Expr, hours, minutes, now, scalar, seconds } from "@hoie/database-client";
 import { createPrivateKey, createPublicKey, generateKeyPairSync, randomBytes, verify as verifySignature } from "node:crypto";
 import {
   b64u,
@@ -102,7 +102,7 @@ describe.skipIf(!enabled)("events (§7.4)", () => {
     expect(claims.events).toEqual({ [type]: payload });
     // The outbox row is marked delivered.
     await waitFor(async () => {
-      const row = await stack.row(Query.table("outbox").filter(col("token").eq(e.token)).columns(["delivered_at", "failed_at"]));
+      const row = await stack.row(Query.table("outbox").index("outbox_service", KeyRange.eq([service])).filter(col("token").eq(e.token)).columns(["delivered_at", "failed_at"]));
       return row?.delivered_at !== null && row?.delivered_at !== undefined && row.failed_at === null;
     }, "the row to be marked delivered");
     return e;
@@ -473,7 +473,7 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
 
     const copy = await stack.spawn({ env: { AUDIT_RETENTION_DAYS: "30" } });
     await copy.ready();
-    await waitFor(async () => (await stack.row(Query.table("audit").filter(col("action").eq("hk.gone")))) === undefined, "housekeeping to run", 10_000);
+    await waitFor(async () => (await stack.row(Query.table("audit").range(KeyRange.of(Bound.included([0]), Bound.Unbounded)).filter(col("action").eq("hk.gone")))) === undefined, "housekeeping to run", 10_000);
   });
   afterAll(async () => {
     await stack.stop();
@@ -542,7 +542,7 @@ describe.skipIf(!enabled)("housekeeping at start (§8)", () => {
     ["audit, past AUDIT_RETENTION_DAYS", "hk.gone", false],
     ["audit, inside AUDIT_RETENTION_DAYS", "hk.kept", true],
   ])("%s", async (_, action, kept) => {
-    expect(await present(Query.table("audit").filter(col("action").eq(action)))).toBe(kept);
+    expect(await present(Query.table("audit").range(KeyRange.of(Bound.included([0]), Bound.Unbounded)).filter(col("action").eq(action)))).toBe(kept);
   });
 
   test("the live session and what hangs off it stay", async () => {
@@ -567,6 +567,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
   const keys = async (): Promise<KeyRow[]> =>
     (await stack.rows(
       Query.table("signing_keys")
+        .whole()
         .orderBy(col("sign_from"))
         .columns(["kid", "public_jwk", "private_key_enc", "publish_at", "sign_from", "retire_at"])
         .select("pending", col("sign_from").gt(now())),
@@ -583,7 +584,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
     const browser = browserOn(stack, copy, admin.browser);
     const res = await browser.api("PUT", `/v1/users/${target.id}/access/wiki`, { role });
     expect(res.status).toBe(200);
-    const row = await stack.row(Query.table("outbox").reverse().limit(1).columns(["token"]));
+    const row = await stack.row(Query.table("outbox").range(KeyRange.of(Bound.included([0]), Bound.Unbounded)).reverse().limit(1).columns(["token"]));
     const jwt = decodeJwt(row!.token);
     expect(jwt.claims.events).toEqual({ "access.changed": { sub: target.id, role } });
     const jwk = published.find((k) => k.kid === jwt.header.kid);
@@ -618,7 +619,7 @@ describe.skipIf(!enabled)("signing keys (§9.3)", () => {
   test("rotation: a successor published a day early, signing from its sign_from; the old key retired a day later, then deleted", async () => {
     const [first] = await keys();
     // 89 days on, the next start publishes a successor that doesn't sign yet.
-    await stack.db.update(Update.table("signing_keys").set("publish_at", now().sub(days(89).add(hours(1)))).set("sign_from", now().sub(days(89).add(hours(1)))));
+    await stack.db.update(Update.table("signing_keys").whole().set("publish_at", now().sub(days(89).add(hours(1)))).set("sign_from", now().sub(days(89).add(hours(1)))));
     const a = await fresh();
     const [old, successor, ...more] = await keys();
     expect(more).toEqual([]);

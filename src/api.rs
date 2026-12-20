@@ -1150,7 +1150,7 @@ pub async fn delete_invite(ctx: Ctx) -> Result<Response> {
 
 // The live secrets of every confidential client, newest first, by client id.
 async fn live_secrets(app: &App) -> Result<HashMap<String, Vec<DateTime<Utc>>>> {
-    let rows = app.db().query(Query::table("client_secrets").filter(col("revoked_at").is_null()).order_by(col("created_at").desc()).columns(["client_id", "created_at"])).await?;
+    let rows = app.db().query(Query::table("client_secrets").whole().filter(col("revoked_at").is_null()).order_by(col("created_at").desc()).columns(["client_id", "created_at"])).await?;
     let mut out: HashMap<String, Vec<DateTime<Utc>>> = HashMap::new();
     for r in &rows {
         out.entry(r.text("client_id")?).or_default().push(r.time("created_at")?);

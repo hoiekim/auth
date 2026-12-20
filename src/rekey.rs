@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use hoie_database_client::{Client, Query, Update};
+use hoie_database_client::{col, Bound, Client, KeyRange, Query, Update};
 
 use crate::crypto::Encrypter;
 use crate::db::{Columns, Tx, Q};
@@ -23,7 +23,28 @@ const COLUMNS: [Column; 2] =
     [Column { label: "TOTP secrets", table: "totp", id: "user_id", sealed: "secret_enc" }, Column { label: "signing keys", table: "signing_keys", id: "kid", sealed: "private_key_enc" }];
 
 async fn ids(q: Q<'_>, column: &Column) -> Result<Vec<String>> {
-    q.query(Query::table(column.table).columns([column.id])).await?.iter().map(|r| r.text(column.id)).collect()
+    if column.table == "signing_keys" {
+        return q.query(Query::table(column.table).whole().columns([column.id])).await?.iter().map(|r| r.text(column.id)).collect();
+    }
+    const PAGE: usize = 500;
+    let mut out = Vec::new();
+    let mut after: Option<String> = None;
+    loop {
+        let range = match &after {
+            None => KeyRange::new(Bound::included([""]), Bound::Unbounded),
+            Some(last) => KeyRange::new(Bound::excluded([last.as_str()]), Bound::Unbounded),
+        };
+        let rows = q.query(Query::table(column.table).range(range).order_by(col(column.id)).limit(PAGE as u64).columns([column.id])).await?;
+        let count = rows.len();
+        for r in &rows {
+            out.push(r.text(column.id)?);
+        }
+        if count < PAGE {
+            break;
+        }
+        after = out.last().cloned();
+    }
+    Ok(out)
 }
 
 async fn read(q: Q<'_>, column: &Column, id: &str) -> Result<Option<Vec<u8>>> {

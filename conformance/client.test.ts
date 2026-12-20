@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { randomBytes } from "node:crypto";
-import { col, now, Query, seconds, Update } from "@hoie/database-client";
+import { KeyRange, Query, Update, col, now, seconds } from "@hoie/database-client";
 import { createAuthClient, InvalidGrant } from "../client/auth-client";
 import { b64u, type Browser, checked, enabled, sha256, Stack } from "./harness";
 
@@ -84,7 +84,7 @@ describe.skipIf(!enabled)("an app using the client library", () => {
     await expect(auth.refresh(login.refreshToken!)).rejects.toBeInstanceOf(InvalidGrant);
     const [changed] = (await stack.outbox("wiki")).filter((e) => e.type === "access.changed" && e.payload.role === "owner");
     expect(changed?.payload).toEqual({ sub: alice, role: "owner" });
-    const tokens = (await stack.rows(Query.table("outbox").filter(col("service").eq("wiki")).reverse().limit(1).columns(["token"]))) as { token: string }[];
+    const tokens = (await stack.rows(Query.table("outbox").index("outbox_service", KeyRange.eq(["wiki"])).reverse().limit(1).columns(["token"]))) as { token: string }[];
     expect(await auth.readEvent(tokens[0]!.token)).toMatchObject({ type: "access.changed", sub: alice, role: "owner" });
 
     // Back to member, then sign out: the SSO session ends, the app is told,
