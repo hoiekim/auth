@@ -136,9 +136,7 @@ pub fn to_db_json(value: &serde_json::Value) -> hoie_database_client::Json {
             } else if let Some(u) = n.as_u64() {
                 hoie_database_client::Json::Number(u.into())
             } else {
-                hoie_database_client::Json::Number(
-                    n.as_f64().and_then(hoie_database_client::JsonNumber::from_f64).unwrap_or_else(|| 0.into()),
-                )
+                hoie_database_client::Json::Number(n.as_f64().and_then(hoie_database_client::JsonNumber::from_f64).unwrap_or_else(|| 0.into()))
             }
         }
         serde_json::Value::String(s) => hoie_database_client::Json::String(s.clone()),

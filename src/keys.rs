@@ -192,7 +192,10 @@ pub async fn rotate_keys(client: &Client, crypt: &Encrypter) -> Result<()> {
         };
         if let Some(n) = delay_days {
             let key = generate_signing_key(crypt);
-            q.insert(Insert::into("signing_keys").set("kid", key.kid).set("public_jwk", to_db_json(&key.jwk)).set("private_key_enc", key.sealed).set("publish_at", now()).set("sign_from", now() + days(n))).await?;
+            q.insert(
+                Insert::into("signing_keys").set("kid", key.kid).set("public_jwk", to_db_json(&key.jwk)).set("private_key_enc", key.sealed).set("publish_at", now()).set("sign_from", now() + days(n)),
+            )
+            .await?;
         }
         // Each key a later one has taken over from retires a day after the
         // first of those began to sign.

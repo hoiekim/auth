@@ -100,7 +100,7 @@ deployment.
 
 Requires rustup, which installs the toolchain `rust-toolchain.toml` pins by
 itself, and a hoie-database server (`docker run -p 5454:5454 -e
-DATABASE_ADMIN_PASSWORD=admin hoie/database:0.1.5`, then `docker exec -e
+DATABASE_ADMIN_PASSWORD=admin hoie/database:0.2.0`, then `docker exec -e
 DATABASE_PASSWORD=auth <container> database create auth`); the tests in
 `conformance/` and `client/` also need
 Bun 1.4.4, the version `packageManager` in `package.json` pins.
