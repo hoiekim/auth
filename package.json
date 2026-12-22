@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "cargo run",
     "start": "cargo run --release --locked",
+    "seed": "bun scripts/seed.ts",
     "typecheck": "tsc --noEmit",
     "test": "cargo test --release --locked && cargo build --release --locked && bun test"
   },

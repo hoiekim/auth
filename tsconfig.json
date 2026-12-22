@@ -15,5 +15,5 @@
     "skipLibCheck": true,
     "types": ["bun"]
   },
-  "include": ["client", "conformance"]
+  "include": ["client", "conformance", "scripts"]
 }
