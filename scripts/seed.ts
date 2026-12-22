@@ -24,6 +24,19 @@ export const hashPassword = (password: string): Promise<string> =>
     timeCost: 2,
   });
 
+export const SEED_CREDENTIAL_COLUMNS = [
+  "id",
+  "user_id",
+  "kind",
+  "name",
+  "service",
+  "scopes",
+  "secret_hash",
+  "created_at",
+] as const;
+
+export const SEED_SERVICES = ["auth", "wiki"] as const;
+
 const ensureUser = async (
   client: Client,
   id: string,
@@ -32,12 +45,18 @@ const ensureUser = async (
   email: string,
   password: string
 ): Promise<string> => {
-  const existing = await client.queryOpt(
+  const byUsername = await client.queryOpt(
     Query.table("users").index("users_username_key", KeyRange.eq([username]))
   );
-  if (existing) return existing.get("id") as string;
+  if (byUsername) return byUsername.get("id") as string;
 
-  await client.insert(
+  const normalizedEmail = email.toLowerCase();
+  const byEmail = await client.queryOpt(
+    Query.table("users").index("users_email", KeyRange.eq([normalizedEmail]))
+  );
+  if (byEmail) return byEmail.get("id") as string;
+
+  const inserted = await client.insert(
     Insert.into("users")
       .columns([
         "id",
@@ -54,7 +73,7 @@ const ensureUser = async (
         id,
         username,
         name,
-        email.toLowerCase(),
+        normalizedEmail,
         now(),
         "person",
         await hashPassword(password),
@@ -62,8 +81,19 @@ const ensureUser = async (
         now(),
       ])
       .onConflictDoNothing()
+      .returning(["id"])
   );
-  return id;
+  if (inserted.affected > 0) {
+    return inserted.one().get("id") as string;
+  }
+
+  const fallback =
+    (await client.queryOpt(Query.table("users").index("users_username_key", KeyRange.eq([username])))) ??
+    (await client.queryOpt(Query.table("users").index("users_email", KeyRange.eq([normalizedEmail]))));
+  if (!fallback) {
+    throw new Error(`Failed to resolve or create user ${username}`);
+  }
+  return fallback.get("id") as string;
 };
 
 export const seedAuth = async (databaseUrl: string): Promise<{ users: number; access: number }> => {
@@ -89,8 +119,8 @@ export const seedAuth = async (databaseUrl: string): Promise<{ users: number; ac
 
     const accessGrants = [
       { userId: adminId, service: "auth", role: "admin" },
-      { userId: adminId, service: "doc", role: "admin" },
-      { userId: memberId, service: "doc", role: "member" },
+      { userId: adminId, service: "wiki", role: "admin" },
+      { userId: memberId, service: "wiki", role: "member" },
     ];
     let access = 0;
     for (const grant of accessGrants) {
@@ -104,29 +134,18 @@ export const seedAuth = async (databaseUrl: string): Promise<{ users: number; ac
     }
 
     const tokenSecret = "seed_api_key_demo_only_not_for_prod";
-    const tokenHash = crypto.createHash("sha256").update(tokenSecret).digest();
+    const secretHash = crypto.createHash("sha256").update(tokenSecret).digest();
     await client.insert(
       Insert.into("credentials")
-        .columns([
-          "id",
-          "user_id",
-          "kind",
-          "name",
-          "service",
-          "scopes",
-          "token_hash",
-          "prefix",
-          "created_at",
-        ])
+        .columns([...SEED_CREDENTIAL_COLUMNS])
         .values([
           "key_seed_demo_0001",
           adminId,
           "api_key",
           "Seed API Key",
-          "doc",
+          "wiki",
           ["read", "write"],
-          tokenHash,
-          tokenSecret.slice(0, 12),
+          secretHash,
           now(),
         ])
         .onConflictDoNothing()
