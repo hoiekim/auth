@@ -141,7 +141,7 @@
   // change noted before leaving (signInAgain).
   function goToLogin(reauth, resume) {
     var params = new URLSearchParams({ return_to: location.pathname + (resume ? "?resume=1" : "") + location.hash });
-    if (reauth) params.set("reauth", "1");
+    if (reauth) params.set("reauth", typeof reauth === "string" ? reauth : "1");
     location.assign("/login?" + params.toString());
   }
 
@@ -196,7 +196,7 @@
     return f.tagName + ":" + f.type + (f.type === "checkbox" ? ":" + f.value : "");
   }
 
-  function signInAgain(trigger) {
+  function signInAgain(trigger, reauth) {
     var noted = false;
     if (trigger && me) {
       try {
@@ -217,7 +217,7 @@
         // Without storage the page comes back as before, without the change.
       }
     }
-    goToLogin(true, noted);
+    goToLogin(reauth || true, noted);
   }
 
   // The change noted before signing in again, when this load is the way back
@@ -307,7 +307,8 @@
       await fn();
     } catch (e) {
       if (e instanceof ApiError && e.code === "reauth_required" && !again) {
-        signInAgain(button && button.closest("[data-resume]"));
+        var isMfa = e.message && e.message.indexOf("second factor") !== -1;
+        signInAgain(button && button.closest("[data-resume]"), isMfa ? "mfa" : "1");
         return;
       }
       if (out && !(e instanceof ApiError && e.status === 401)) say(out, (e && e.message) || "That didn't work.");

@@ -524,6 +524,7 @@ describe.skipIf(!enabled)("signing in", () => {
       ["", []],
       ["?second_factor=wiki", ["Your role on wiki needs a second factor: sign in with your password and authenticator code, or with a passkey."]],
       ["?reauth=1", ["Sign in again to continue."]],
+      ["?reauth=mfa", ["Sign in again with your second factor to continue."]],
       ["?reauth=", []],
       ["?notice=activated", ["Your password is set. Sign in."]],
       ["?notice=reset", ["Your password is changed. Sign in."]],
@@ -532,6 +533,7 @@ describe.skipIf(!enabled)("signing in", () => {
       ["?second_factor=", []],
       ["?second_factor=tasks&reauth=1&notice=reset", ["Your role on tasks needs a second factor: sign in with your password and authenticator code, or with a passkey."]],
       ["?reauth=yes&notice=activated", ["Sign in again to continue."]],
+      ["?reauth=mfa&notice=activated", ["Sign in again with your second factor to continue."]],
     ])("notice for %p", async (query, expected) => {
       const { notices: n, errors } = await notices(query);
       expect(n).toEqual(expected);

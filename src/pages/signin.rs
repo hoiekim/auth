@@ -100,6 +100,7 @@ pub async fn get_login(ctx: Ctx) -> Result<Response> {
     let return_to = local_path(q.get("return_to"));
     let notice = match (q.get("second_factor").filter(|s| !s.is_empty()), q.get("reauth").filter(|s| !s.is_empty()), q.get("notice")) {
         (Some(service), _, _) => Some(format!("Your role on {} needs a second factor: sign in with your password and authenticator code, or with a passkey.", utf16_prefix(service, 64))),
+        (None, Some("mfa"), _) => Some("Sign in again with your second factor to continue.".to_string()),
         (None, Some(_), _) => Some("Sign in again to continue.".to_string()),
         (None, None, Some("activated")) => Some("Your password is set. Sign in.".to_string()),
         (None, None, Some("reset")) => Some("Your password is changed. Sign in.".to_string()),
