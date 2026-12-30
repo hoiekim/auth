@@ -728,16 +728,22 @@
       me.mfa.recovery_codes ? "Make new recovery codes" : "Make recovery codes",
     );
     var holder = el("div", { class: "row-detail" });
+    function hintText(count) {
+      var left = count + " unused code" + (count === 1 ? "" : "s") + " left.";
+      return left + " Each works once, when you can't use your phone or passkey.";
+    }
+    var hint = el("p", { class: "hint" }, hintText(me.mfa.recovery_codes));
     regen.addEventListener("click", function () {
       if (me.mfa.recovery_codes && !confirm("Make new recovery codes? The ones you have stop working.")) return;
       act(regen, out, async function () {
         var r = await api("POST", "/v1/me/recovery-codes", {});
         me.mfa.recovery_codes = r.codes.length;
+        hint.textContent = hintText(me.mfa.recovery_codes);
+        regen.textContent = "Make new recovery codes";
         clear(holder);
         holder.append(secretBox("Your recovery codes", r.codes.join("\n"), "Each works once. Shown only now: keep them somewhere safe.", true));
       });
     });
-    var left = me.mfa.recovery_codes + " unused code" + (me.mfa.recovery_codes === 1 ? "" : "s") + " left.";
     line.append(
       el(
         "div",
@@ -747,7 +753,7 @@
           "div",
           { class: "row-main" },
           el("div", { class: "row-title" }, el("span", {}, "Recovery codes")),
-          el("p", { class: "hint" }, left + " Each works once, when you can't use your phone or passkey."),
+          hint,
         ),
       ),
       regen,
