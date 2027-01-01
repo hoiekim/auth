@@ -13,7 +13,7 @@
     "test": "cargo test --release --locked && cargo build --release --locked && bun test"
   },
   "devDependencies": {
-    "@hoie/database-client": "0.2.0",
+    "@hoie/database-client": "0.3.0",
     "@types/bun": "^1.4.2",
     "typescript": "^7.0.2"
   }
