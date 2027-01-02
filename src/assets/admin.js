@@ -291,6 +291,7 @@
 
   function say(node, message, kind) {
     node.className = kind === "ok" ? "success" : "error";
+    node.setAttribute("role", kind === "ok" ? "status" : "alert");
     clear(node);
     if (message) node.append(icon(kind === "ok" ? "check" : "alert"), el("span", {}, message));
     node.hidden = !message;
