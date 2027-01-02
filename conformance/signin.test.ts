@@ -1915,6 +1915,14 @@ describe.skipIf(!enabled)("signing in", () => {
       expect((await b.get("/account")).status).toBe(200);
     });
 
+    test("an admin without any enrolled second factor is sent to /mfa-required", async () => {
+      const user = await stack.user({ username: uname("nofactor"), access: { auth: "admin" } });
+      const b = await stack.session(user, { amr: ["pwd"] });
+      const res = await b.get("/admin");
+      expect(res.status).toBe(302);
+      expect(res.headers.get("Location")).toBe("/mfa-required?service=auth&return_to=%2Fadmin");
+    });
+
     test("an admin signed in with a passkey sees the admin page", async () => {
       const user = await stack.user({ username: uname("pkadm"), access: { auth: "admin" } });
       const b = await stack.session(user, { amr: ["swk", "user", "mfa"] });

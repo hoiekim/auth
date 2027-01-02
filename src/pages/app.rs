@@ -5,6 +5,7 @@
 use crate::access::role_of;
 use crate::app::App;
 use crate::error::Result;
+use crate::factors::factors_of;
 use crate::http::{asset, error_response, redirect, Extras, Response};
 use crate::pages::layout::{h, logo, message_page, page, PageOptions};
 use crate::server::Ctx;
@@ -85,7 +86,13 @@ pub async fn admin_page(ctx: Ctx) -> Result<Response> {
         return Ok(message_page(app, 403, "No access", "This page is for auth's administrators.", Some(("/account", "Your account")), Extras::default()));
     }
     if !session.has_mfa() {
-        return Ok(redirect(&format!("/login?{}", form_encode(&[("return_to", "/admin"), ("second_factor", AUTH_SERVICE)])), Extras::default(), 302));
+        let factors = factors_of(app.db(), &session.user_id).await?;
+        let location = if factors.totp || factors.passkeys > 0 {
+            format!("/login?{}", form_encode(&[("return_to", "/admin"), ("second_factor", AUTH_SERVICE)]))
+        } else {
+            format!("/mfa-required?{}", form_encode(&[("service", AUTH_SERVICE), ("return_to", "/admin")]))
+        };
+        return Ok(redirect(&location, Extras::default(), 302));
     }
     let meta = vec![("csrf-token".to_string(), csrf_token(app, &session)), ("cli".to_string(), crate::cli::NAME.to_string())];
     let opts = PageOptions { header: Some(header(app, "admin")), scripts: vec!["admin.js"], meta, ..Default::default() };
